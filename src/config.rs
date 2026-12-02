@@ -14,7 +14,7 @@ pub const DEFAULT_API_URL: &str =
 pub const KEYS: &[(&str, &str, &str)] = &[
     ("compiler.format", "binary|xml", "binary"),
     ("compiler.output_dir", "path", "build"),
-    ("compiler.compression", "automatic|enabled|disabled", "automatic"),
+    ("compiler.compression", "automatic|enabled|disabled|zstd", "automatic"),
     ("compiler.autofill", "off|normalize|defaults", "normalize"),
     ("compiler.preserve_unknown_properties", "true|false", "true"),
     ("templates.name", "baseplate|empty", "baseplate"),

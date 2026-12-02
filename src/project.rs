@@ -173,7 +173,7 @@ impl Project {
             one_of("compiler.autofill", v, &["off", "normalize", "defaults"])?;
         }
         if let Some(v) = &file.compiler.compression {
-            one_of("compiler.compression", v, &["automatic", "enabled", "disabled"])?;
+            one_of("compiler.compression", v, &["automatic", "enabled", "disabled", "zstd"])?;
         }
         Ok(Project { root: root.to_path_buf(), file })
     }
@@ -262,7 +262,7 @@ format = \"binary\"
 output = \"build/{file}.{ext}\"
 preserve_unknown_properties = true
 # autofill = \"normalize\"   # off | normalize | defaults (needs `stewdio api update`)
-# compression = \"automatic\"  # automatic | enabled | disabled
+# compression = \"automatic\"  # automatic | enabled | disabled | zstd
 
 [decompiler]
 extract_scripts = true

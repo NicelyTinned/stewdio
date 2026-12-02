@@ -74,6 +74,19 @@ pub fn download_asset(id: u64, version: Option<u64>, key: &str, what: &str) -> C
     Ok(file.body)
 }
 
+/// Keep a download that could not be converted so it can be inspected with `stewdio chunks`.
+fn save_failed(data: &[u8], place: u64) -> String {
+    let path = PathBuf::from(format!("stewdio-failed-{place}.rbxl"));
+    match fs::write(&path, data) {
+        Ok(()) => format!(
+            "\nThe downloaded file was saved as {} (run `stewdio chunks {}` to inspect it)",
+            path.display(),
+            path.display()
+        ),
+        Err(_) => String::new(),
+    }
+}
+
 fn place_name(universe: u64, place: u64, key: &str) -> Option<String> {
     let url = format!("https://apis.roblox.com/cloud/v2/universes/{universe}/places/{place}");
     let r = http::request("GET", &url, &[("x-api-key", key.to_string())], None, None).ok()?;
@@ -121,7 +134,10 @@ pub fn from(a: FromArgs) -> CliResult<()> {
     ui::step(&format!("Requesting place {} ...", a.place));
     let data = download_place(a.place, a.version, &key)?;
     ui::step(&format!("Downloaded {}", upload::human(data.len())));
-    let stats = commands::import_bytes(&data, &name, &out, false, false, a.no_scripts, Some(a.universe), Some(a.place))?;
+    let stats = match commands::import_bytes(&data, &name, &out, false, false, a.no_scripts, Some(a.universe), Some(a.place)) {
+        Ok(s) => s,
+        Err(e) => return Err(CliError::new(e.code, format!("{}{}", e.message, save_failed(&data, a.place)))),
+    };
 
     // keep the download as the baseline snapshot so `stewdio revert` can return to it
     let tmp_dir = out.join(".stewdio");
@@ -167,7 +183,10 @@ pub fn pull(a: PullArgs) -> CliResult<()> {
     let key = require_key(a.profile.as_deref())?;
     ui::step(&format!("Requesting place {place} ..."));
     let data = download_place(place, a.version, &key)?;
-    let decoded = commands::decode_bytes(&data)?;
+    let decoded = match commands::decode_bytes(&data) {
+        Ok(d) => d,
+        Err(e) => return Err(CliError::new(e.code, format!("{}{}", e.message, save_failed(&data, place)))),
+    };
     let incoming: usize = decoded.roots.iter().map(|r| r.count()).sum();
     let current = fsproj::load(&project.root, false);
     let existing: usize = current.roots.iter().map(|r| r.count()).sum();

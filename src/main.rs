@@ -30,6 +30,7 @@ mod upload;
 mod util;
 mod validate;
 mod xml;
+mod zstd;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use error::CliResult;
@@ -94,6 +95,11 @@ enum Command {
     Assets(assets::AssetsArgs),
     /// Convert between Stewdio projects and Rojo projects
     Rojo(rojo::RojoArgs),
+    /// Show the header and chunk table of a binary place/model (for diagnosing format problems)
+    Chunks {
+        /// A .rbxl or .rbxm file
+        file: std::path::PathBuf,
+    },
     /// Display Stewdio version
     Version,
 }
@@ -136,6 +142,13 @@ fn run(cli: Cli) -> CliResult<()> {
         Command::Open => commands::open_built(),
         Command::Assets(a) => assets::run(a),
         Command::Rojo(a) => rojo::run(a),
+        Command::Chunks { file } => {
+            let data = std::fs::read(&file)?;
+            for line in rbxl::describe(&data).map_err(|e| error::CliError::new(error::PARSE, e))? {
+                println!("{line}");
+            }
+            Ok(())
+        }
         Command::Version => {
             println!("stewdio {}", env!("CARGO_PKG_VERSION"));
             Ok(())

@@ -19,7 +19,7 @@ const KEYS: &[(&str, &str)] = &[
     ("compiler.format", "binary|xml"),
     ("compiler.output", "path"),
     ("compiler.autofill", "off|normalize|defaults"),
-    ("compiler.compression", "automatic|enabled|disabled"),
+    ("compiler.compression", "automatic|enabled|disabled|zstd"),
     ("compiler.preserve_unknown_properties", "bool"),
     ("decompiler.extract_scripts", "bool"),
     ("decompiler.extract_assets", "bool"),

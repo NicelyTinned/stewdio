@@ -576,6 +576,85 @@ fn resolve_refs(inst: &mut Instance, map: &HashMap<i32, String>, warnings: &mut 
     }
 }
 
+fn hex_prefix(b: &[u8], n: usize) -> String {
+    b.iter().take(n).map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ")
+}
+
+/// Decompress one chunk payload. Zstd frames are recognised by their magic number; otherwise the payload
+/// is an LZ4 block. A few unusual layouts are tried as fallbacks so files from newer Studio builds still open.
+/// Returns the data and the name of the method that worked.
+fn decompress_chunk(raw: &[u8], uncomp: usize) -> Result<(Vec<u8>, &'static str), String> {
+    let mut errs: Vec<String> = Vec::new();
+    if crate::zstd::is_zstd(raw) {
+        match crate::zstd::decompress(raw, uncomp) {
+            Ok(v) => return Ok((v, "zstd")),
+            Err(e) => errs.push(format!("zstd: {e}")),
+        }
+    }
+    match lz4::decompress(raw, uncomp) {
+        Ok(v) => return Ok((v, "lz4")),
+        Err(e) => errs.push(format!("lz4: {e}")),
+    }
+    // LZ4 block prefixed with its uncompressed size
+    if raw.len() > 4 && raw[..4] == (uncomp as u32).to_le_bytes() {
+        if let Ok(v) = lz4::decompress(&raw[4..], uncomp) {
+            return Ok((v, "lz4 (size-prefixed)"));
+        }
+    }
+    // a Zstd frame that does not start at the very beginning of the payload
+    for k in 1..=16usize.min(raw.len()) {
+        if k + 4 <= raw.len() && crate::zstd::is_zstd(&raw[k..]) {
+            if let Ok(v) = crate::zstd::decompress(&raw[k..], uncomp) {
+                return Ok((v, "zstd (after a prefix)"));
+            }
+        }
+    }
+    Err(errs.join("; "))
+}
+
+/// Human-readable header and chunk table of a binary place/model (used by `stewdio chunks`).
+pub fn describe(data: &[u8]) -> Result<Vec<String>, String> {
+    if data.len() < 32 || &data[..MAGIC.len()] != MAGIC {
+        return Err(format!("not a binary Roblox file (starts with {})", hex_prefix(data, 16)));
+    }
+    let mut c = Cur::new(&data[MAGIC.len()..]);
+    let version = c.take(2)?;
+    let classes = c.u32()?;
+    let insts = c.u32()?;
+    c.take(8)?;
+    let mut lines = vec![format!(
+        "header: version {}, {} classes, {} instances",
+        u16::from_le_bytes([version[0], version[1]]),
+        classes,
+        insts
+    )];
+    while c.p < c.d.len() {
+        let name = c.take(4)?;
+        let comp = c.u32()? as usize;
+        let uncomp = c.u32()? as usize;
+        let reserved = c.u32()?;
+        let tag = String::from_utf8_lossy(name).trim_end_matches('\0').to_string();
+        let stored = if comp == 0 { uncomp } else { comp };
+        let raw = c.take(stored)?;
+        let kind = if comp == 0 {
+            "stored (not compressed)".to_string()
+        } else {
+            match decompress_chunk(raw, uncomp) {
+                Ok((_, how)) => format!("compressed with {how}"),
+                Err(e) => format!("FAILED to decompress ({e})"),
+            }
+        };
+        lines.push(format!(
+            "{tag:<5} compressed={comp:<8} uncompressed={uncomp:<8} reserved={reserved}  {kind}  [{}]",
+            hex_prefix(raw, 12)
+        ));
+        if tag == "END" {
+            break;
+        }
+    }
+    Ok(lines)
+}
+
 pub fn decode(data: &[u8]) -> Result<Decoded, String> {
     if data.len() < 32 || &data[..MAGIC.len()] != MAGIC {
         return Err("Not a Roblox binary place file (bad header)".to_string());
@@ -606,8 +685,14 @@ pub fn decode(data: &[u8]) -> Result<Decoded, String> {
             c.take(uncomp)?.to_vec()
         } else {
             let raw = c.take(comp)?;
-            lz4::decompress(raw, uncomp)
-                .map_err(|e| format!("Failed to decompress binary chunk '{tag}': {e}"))?
+            decompress_chunk(raw, uncomp)
+                .map(|(v, _)| v)
+                .map_err(|e| {
+                    format!(
+                        "Failed to decompress binary chunk '{tag}': {e} (compressed {comp} bytes, expected {uncomp}; payload starts with {})",
+                        hex_prefix(raw, 12)
+                    )
+                })?
         };
         let mut p = Cur::new(&payload);
         match tag.as_str() {
@@ -701,9 +786,14 @@ pub fn decode(data: &[u8]) -> Result<Decoded, String> {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Compression {
+    /// LZ4, only when it makes a chunk smaller
     Auto,
+    /// LZ4, always
     Enabled,
+    /// no compression
     Disabled,
+    /// Zstandard, when it makes a chunk smaller
+    Zstd,
 }
 
 impl Compression {
@@ -711,6 +801,7 @@ impl Compression {
         match s {
             "enabled" => Compression::Enabled,
             "disabled" => Compression::Disabled,
+            "zstd" => Compression::Zstd,
             _ => Compression::Auto,
         }
     }
@@ -779,7 +870,7 @@ fn write_chunk(out: &mut Vec<u8>, name: &[u8; 4], payload: &[u8], comp: Compress
     out.extend_from_slice(name);
     let mut compressed: Option<Vec<u8>> = None;
     if comp != Compression::Disabled && !payload.is_empty() {
-        let c = lz4::compress(payload);
+        let c = if comp == Compression::Zstd { crate::zstd::compress(payload) } else { lz4::compress(payload) };
         if comp == Compression::Enabled || c.len() < payload.len() {
             compressed = Some(c);
         }
@@ -1328,6 +1419,16 @@ mod tests {
             _ => panic!("ref should be text"),
         }
         assert_eq!(back.roots[0].children[1].source.as_deref(), Some("print(1)"));
+    }
+
+    #[test]
+    fn zstd_and_other_compression_round_trip() {
+        let d = rbxlx::decode(SAMPLE).unwrap();
+        for comp in [Compression::Zstd, Compression::Enabled, Compression::Disabled, Compression::Auto] {
+            let e = encode(&d.roots, true, comp).unwrap();
+            let back = decode(&e.bytes).unwrap();
+            assert_eq!(back.roots[0].count(), 3, "{comp:?}");
+        }
     }
 
     #[test]

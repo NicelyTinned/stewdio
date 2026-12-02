@@ -140,6 +140,21 @@ the properties that are set are listed. Defaults come from the dump when it has 
 Ctrl+D duplicates the selected instance. The mouse works too (click rows and menu items,
 scroll wheel). Saving moves the old instance folders to `.stewdio/backup/` first (the newest 5 are kept).
 
+## Compression
+
+Binary places and models (`.rbxl` / `.rbxm`) store their chunks compressed. Stewdio **reads both LZ4 and Zstandard**
+chunks (detected per chunk by the Zstd magic number) and decompresses them transparently. For **writing**, set
+`compiler.compression` (Project.toml or `stewdio config`): `automatic` (LZ4 when it helps, the default), `enabled`
+(always LZ4), `disabled`, or `zstd` (Zstandard when it helps). LZ4 stays the default because every Studio version can
+read it; switch to `zstd` if you specifically want Zstd output. XML files are never compressed. Zstd uses the pure-Rust
+`ruzstd` crate, so it works on every build target.
+
+## Troubleshooting binary files
+
+`stewdio chunks <file.rbxl>` prints the header and every chunk (sizes, how it is compressed, the first bytes) and tells
+you which chunk cannot be decompressed. When `from` or `pull` cannot convert a download, the file is kept as
+`stewdio-failed-<place id>.rbxl` in the current directory so you can run `chunks` on it.
+
 ## Output format
 
 The **file extension decides the format** (`--output game.rbxlx` is always XML); `--xml` / `--binary` override the
