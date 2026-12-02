@@ -9,7 +9,7 @@ clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 toml_edit = "0.22"
-ruzstd = "0.7"
+ruzstd = "0.9.1"
 crossterm = "0.27"
 clap_complete = "4"
 
