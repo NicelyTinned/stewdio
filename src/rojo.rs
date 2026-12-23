@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::*;
 use crate::hjson::{self, Value};
+use crate::ignore::IgnoreSet;
 use crate::model::*;
 use crate::project::{self, Project};
 use crate::{api, assets, commands, fsproj, ui, util};
@@ -593,6 +594,71 @@ struct Importer {
     base: PathBuf,
     next: usize,
     warnings: Vec<String>,
+    /// Something could not be read or parsed, so the tree is incomplete.
+    broken: bool,
+    ignore: Vec<IgnoreSet>,
+    /// Paths outside the project directory that `$path` or nested projects point at.
+    watch: Vec<PathBuf>,
+    depth: usize,
+}
+
+/// A Rojo project read into Stewdio's instance model.
+pub struct RojoTree {
+    pub name: String,
+    pub roots: Vec<Instance>,
+    pub is_place: bool,
+    pub warnings: Vec<String>,
+    pub broken: bool,
+    pub watch: Vec<PathBuf>,
+    /// The parsed project file (for serve settings such as `servePort`).
+    pub project: Value,
+}
+
+fn lua_literal(v: &Value, ind: usize) -> String {
+    let pad = "\t".repeat(ind + 1);
+    let end = "\t".repeat(ind);
+    let quote = |s: &str| {
+        let mut o = String::from("\"");
+        for c in s.chars() {
+            match c {
+                '"' => o.push_str("\\\""),
+                '\\' => o.push_str("\\\\"),
+                '\n' => o.push_str("\\n"),
+                '\r' => o.push_str("\\r"),
+                c if (c as u32) < 32 => o.push_str(&format!("\\{:03}", c as u32)),
+                c => o.push(c),
+            }
+        }
+        o.push('"');
+        o
+    };
+    match v {
+        Value::Null => "nil".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.clone(),
+        Value::Str(s) => quote(s),
+        Value::Array(a) => {
+            let body: String = a.iter().map(|x| format!("{pad}{},\n", lua_literal(x, ind + 1))).collect();
+            format!("{{\n{body}{end}}}")
+        }
+        Value::Object(o) => {
+            let body: String = o.iter().map(|(k, x)| format!("{pad}[{}] = {},\n", quote(k), lua_literal(x, ind + 1))).collect();
+            format!("{{\n{body}{end}}}")
+        }
+    }
+}
+
+fn toml_value(v: &toml::Value) -> Value {
+    match v {
+        toml::Value::String(s) => Value::Str(s.clone()),
+        toml::Value::Integer(i) => Value::Number(i.to_string()),
+        toml::Value::Float(f) if f.is_finite() => Value::Number(f.to_string()),
+        toml::Value::Float(_) => Value::Null,
+        toml::Value::Boolean(b) => Value::Bool(*b),
+        toml::Value::Datetime(d) => Value::Str(d.to_string()),
+        toml::Value::Array(a) => Value::Array(a.iter().map(toml_value).collect()),
+        toml::Value::Table(t) => Value::Object(t.iter().map(|(k, v)| (k.clone(), toml_value(v))).collect()),
+    }
 }
 
 impl Importer {
@@ -605,6 +671,7 @@ impl Importer {
         let text = match fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) => {
+                self.broken = true;
                 self.warnings.push(format!("{}: cannot read ({e})", path.display()));
                 return None;
             }
@@ -612,6 +679,7 @@ impl Importer {
         match hjson::parse(&text) {
             Ok(v) => Some(v),
             Err(e) => {
+                self.broken = true;
                 self.warnings.push(format!("{}: invalid JSON ({e})", path.display()));
                 None
             }
@@ -681,6 +749,7 @@ impl Importer {
         };
         let mut inst = self.inst(class, name);
         inst.source = Some(src);
+        inst.file = Some(path.to_path_buf());
         let fname = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let (stem, _) = classify(&fname);
         let meta = path.with_file_name(format!("{stem}.meta.json"));
@@ -714,7 +783,59 @@ impl Importer {
         Some(inst)
     }
 
+    fn ignored(&self, path: &Path, is_dir: bool) -> bool {
+        let rel = path.strip_prefix(&self.base).unwrap_or(path).to_string_lossy().replace('\\', "/");
+        self.ignore.iter().any(|s| s.is_ignored(&rel, is_dir))
+    }
+
+    /// Read a project file nested inside another project.
+    fn nested(&mut self, file: &Path, default_name: &str, ctx: &str) -> Option<Instance> {
+        if self.depth >= 16 {
+            self.broken = true;
+            self.warnings.push(format!("{ctx}: project files are nested too deeply (do they include each other?)"));
+            return None;
+        }
+        let v = self.read_json(file)?;
+        let Some(tree) = v.get("tree") else {
+            self.broken = true;
+            self.warnings.push(format!("{ctx}: nested project has no \"tree\""));
+            return None;
+        };
+        let name = v.get("name").and_then(|n| n.as_str()).unwrap_or(default_name).to_string();
+        let base = file.parent().map(Path::to_path_buf).unwrap_or_default();
+        let old = std::mem::replace(&mut self.base, base.clone());
+        self.watch.push(base);
+        self.depth += 1;
+        let inst = self.node(&name, tree, false, ctx);
+        self.depth -= 1;
+        self.base = old;
+        inst
+    }
+
+    fn data_module(&mut self, name: &str, path: &Path, lower: &str, ctx: &str) -> Option<Instance> {
+        let value = if lower.ends_with(".toml") {
+            let parsed = fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|t| toml::from_str::<toml::Table>(&t).map_err(|e| e.to_string()));
+            match parsed {
+                Ok(t) => toml_value(&toml::Value::Table(t)),
+                Err(e) => {
+                    self.broken = true;
+                    self.warnings.push(format!("{ctx}: invalid TOML ({e})"));
+                    return None;
+                }
+            }
+        } else {
+            self.read_json(path)?
+        };
+        let mut inst = self.inst("ModuleScript", name);
+        inst.source = Some(format!("return {}\n", lua_literal(&value, 0)));
+        Some(inst)
+    }
+
     fn dir_instance(&mut self, name: &str, dir: &Path, ctx: &str) -> Option<Instance> {
+        let project = dir.join("default.project.json");
+        if project.is_file() {
+            return self.nested(&project, name, ctx);
+        }
         let mut inst = self.inst("Folder", name);
         let mut entries: Vec<(String, PathBuf)> = match fs::read_dir(dir) {
             Ok(rd) => rd.flatten().map(|e| (e.file_name().to_string_lossy().to_string(), e.path())).collect(),
@@ -732,6 +853,7 @@ impl Importer {
                     if let Ok(b) = fs::read(p) {
                         inst.class = class.to_string();
                         inst.source = Some(String::from_utf8_lossy(&b).into_owned());
+                        inst.file = Some(p.clone());
                     }
                 }
             }
@@ -741,7 +863,7 @@ impl Importer {
             self.apply_meta(&mut inst, &init_meta, ctx);
         }
         for (fname, p) in entries {
-            if fname.starts_with('.') {
+            if fname.starts_with('.') || self.ignored(&p, p.is_dir()) {
                 continue;
             }
             let child_ctx = format!("{ctx}/{fname}");
@@ -766,9 +888,10 @@ impl Importer {
                     Some(sv)
                 }
                 Kind::Meta => None,
-                Kind::Project => {
-                    self.warnings.push(format!("{child_ctx}: nested project files are not imported"));
-                    None
+                Kind::Project => self.nested(&p, &stem, &child_ctx),
+                Kind::Other if fname.ends_with(".json") || fname.ends_with(".toml") => {
+                    let stem = fname.rsplit_once('.').map(|x| x.0).unwrap_or(&fname).to_string();
+                    self.data_module(&stem, &p, &fname.to_ascii_lowercase(), &child_ctx)
                 }
                 Kind::Other => {
                     self.warnings.push(format!("{child_ctx}: unsupported file type was skipped"));
@@ -787,6 +910,7 @@ impl Importer {
             return self.dir_instance(name, path, ctx);
         }
         if !path.is_file() {
+            self.broken = true;
             self.warnings.push(format!("{ctx}: $path '{}' does not exist", path.display()));
             return None;
         }
@@ -796,6 +920,10 @@ impl Importer {
             Kind::Script(class) => self.script_file(name, path, class),
             Kind::Model => self.read_json(path).and_then(|v| self.model_value(name, &v, ctx)),
             Kind::Rbx => self.rbx_file(name, path),
+            Kind::Project => self.nested(path, name, ctx),
+            _ if fname.ends_with(".json") || fname.ends_with(".toml") => {
+                self.data_module(name, path, &fname.to_ascii_lowercase(), ctx)
+            }
             _ => {
                 self.warnings.push(format!("{ctx}: unsupported $path file '{fname}'"));
                 None
@@ -815,9 +943,15 @@ impl Importer {
         let mut inst = match v.get("$path").and_then(|p| p.as_str()) {
             Some(p) => {
                 let full = self.base.join(p);
+                if !full.starts_with(&self.base) || p.contains("..") {
+                    self.watch.push(full.clone());
+                }
                 let mut i = self.path_instance(key, &full, ctx)?;
                 if let Some(c) = &class_override {
                     i.class = c.clone();
+                } else if i.class == "Folder" && (parent_is_datamodel || key == "StarterPlayerScripts" || key == "StarterCharacterScripts") {
+                    // like Rojo, a service given only a `$path` takes its class from its name
+                    i.class = key.to_string();
                 }
                 i
             }
@@ -845,8 +979,17 @@ impl Importer {
     }
 }
 
-fn import(input: PathBuf, output: Option<PathBuf>, name: Option<String>, overwrite: bool) -> CliResult<()> {
-    let file = if input.is_dir() { input.join("default.project.json") } else { input.clone() };
+/// The project file for a Rojo project given as a directory or a `*.project.json` file.
+pub fn project_file(input: &Path) -> PathBuf {
+    if input.is_dir() {
+        input.join("default.project.json")
+    } else {
+        input.to_path_buf()
+    }
+}
+
+pub fn load(input: &Path, name: Option<String>) -> CliResult<RojoTree> {
+    let file = project_file(input);
     if !file.is_file() {
         return Err(CliError::new(ARGS, format!("Rojo project file '{}' not found", file.display())));
     }
@@ -855,15 +998,30 @@ fn import(input: PathBuf, output: Option<PathBuf>, name: Option<String>, overwri
     let tree = v
         .get("tree")
         .ok_or_else(|| CliError::new(PARSE, "The Rojo project has no \"tree\""))?;
-    let base = file.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+    let base = file.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
     let name = name
         .or_else(|| v.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
         .unwrap_or_else(|| "rojo-project".to_string());
-    let out = output.unwrap_or_else(|| PathBuf::from(".").join(util::sanitize_name(&name)));
-    commands::prepare_output_dir(&out, overwrite)?;
+    let globs: String = v
+        .get("globIgnorePaths")
+        .and_then(|g| g.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|g| g.as_str())
+        // `**/x` also matches `x` at the top level
+        .map(|g| format!("{g}\n{}\n", g.strip_prefix("**/").unwrap_or(g)))
+        .collect();
 
     let is_place = tree.get("$className").and_then(|c| c.as_str()) == Some("DataModel");
-    let mut imp = Importer { base, next: 0, warnings: Vec::new() };
+    let mut imp = Importer {
+        base,
+        next: 0,
+        warnings: Vec::new(),
+        broken: false,
+        ignore: vec![IgnoreSet::parse(&globs)],
+        watch: Vec::new(),
+        depth: 0,
+    };
     let mut roots: Vec<Instance> = Vec::new();
     if is_place {
         if let Value::Object(o) = tree {
@@ -889,6 +1047,16 @@ fn import(input: PathBuf, output: Option<PathBuf>, name: Option<String>, overwri
     imp.warnings.extend(fill.errors);
     imp.warnings.extend(fill.warnings);
 
+    let mut watch = imp.watch;
+    watch.push(imp.base);
+    Ok(RojoTree { name, roots, is_place, warnings: imp.warnings, broken: imp.broken, watch, project: v })
+}
+
+fn import(input: PathBuf, output: Option<PathBuf>, name: Option<String>, overwrite: bool) -> CliResult<()> {
+    let RojoTree { name, roots, is_place, mut warnings, .. } = load(&input, name)?;
+    let out = output.unwrap_or_else(|| PathBuf::from(".").join(util::sanitize_name(&name)));
+    commands::prepare_output_dir(&out, overwrite)?;
+
     fs::create_dir_all(&out)?;
     let mut write_warnings = Vec::new();
     fsproj::write_children(&out, &roots, &fsproj::WriteOptions { write_scripts: true }, &mut write_warnings)?;
@@ -897,7 +1065,7 @@ fn import(input: PathBuf, output: Option<PathBuf>, name: Option<String>, overwri
     fs::write(out.join(".stewdioignore"), project::DEFAULT_IGNORE)?;
     fs::create_dir_all(out.join(assets::DIR))?;
     fs::write(out.join(assets::DIR).join(".gitkeep"), "")?;
-    imp.warnings.extend(write_warnings);
+    warnings.extend(write_warnings);
 
     let instances: usize = roots.iter().map(|r| r.count()).sum();
     let scripts: usize = roots.iter().map(|r| r.script_count()).sum();
@@ -906,12 +1074,12 @@ fn import(input: PathBuf, output: Option<PathBuf>, name: Option<String>, overwri
     println!("Type: {kind}");
     println!("Instances: {instances}");
     println!("Scripts: {scripts}");
-    println!("Warnings: {}", imp.warnings.len());
-    for w in imp.warnings.iter().take(10) {
+    println!("Warnings: {}", warnings.len());
+    for w in warnings.iter().take(10) {
         ui::warning(w);
     }
-    if imp.warnings.len() > 10 {
-        println!("... and {} more", imp.warnings.len() - 10);
+    if warnings.len() > 10 {
+        println!("... and {} more", warnings.len() - 10);
     }
     println!("Output: {}", out.display());
     Ok(())
@@ -938,5 +1106,16 @@ mod tests {
         let v = hjson::parse("{ \"position\": [0, 5, 0], \"orientation\": [0, 90, 0] }").unwrap();
         let p = rojo_value("CFrame", &v).unwrap();
         assert_eq!(p.ty, "CoordinateFrame");
+    }
+
+    #[test]
+    fn services_with_only_a_path_keep_their_class() {
+        let dir = std::env::temp_dir().join(format!("stewdio-rojo-test-{}", std::process::id()));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("default.project.json"), r#"{"name":"t","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"src"}}}"#).unwrap();
+        let t = load(&dir, None).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(t.roots[0].class, "ReplicatedStorage");
+        assert!(!t.broken);
     }
 }

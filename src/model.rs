@@ -68,6 +68,8 @@ pub struct Instance {
     pub tags: Vec<String>,
     pub source: Option<String>,
     pub children: Vec<Instance>,
+    /// File the script source was read from (only set by the project loaders).
+    pub file: Option<std::path::PathBuf>,
 }
 
 impl Instance {
@@ -80,6 +82,7 @@ impl Instance {
             tags: Vec::new(),
             source: None,
             children: Vec::new(),
+            file: None,
         }
     }
 

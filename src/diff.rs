@@ -1,4 +1,4 @@
-//! `stewdio diff`: compare two place/model files or project directories.
+//! `stewdio diff`: compare two place/model files or project directories, or the live place with this project.
 use clap::Args;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -9,14 +9,21 @@ use crate::error::*;
 use crate::fsproj;
 use crate::model::*;
 use crate::project::Project;
-use crate::ui;
+use crate::{api, assets, auth, remote, ui, upload};
 
 #[derive(Args)]
 pub struct DiffArgs {
-    /// First file or project directory
-    pub a: PathBuf,
+    /// First file or project directory (omit both to compare the live place with this project)
+    #[arg(requires = "b")]
+    pub a: Option<PathBuf>,
     /// Second file or project directory
-    pub b: PathBuf,
+    pub b: Option<PathBuf>,
+    /// Compare against this place version instead of the latest
+    #[arg(long, conflicts_with = "a")]
+    pub version: Option<u64>,
+    /// Authentication profile to use for the download
+    #[arg(long, conflicts_with = "a")]
+    pub profile: Option<String>,
     /// Only compare instances, not properties or scripts
     #[arg(long)]
     pub no_props: bool,
@@ -109,9 +116,52 @@ fn line_delta(a: &str, b: &str) -> (usize, usize) {
     (added, removed)
 }
 
+/// Downloaded place bytes as they would look after `pull`, so that conversion to files and back
+/// does not show up as a difference.
+fn as_pulled(data: &[u8]) -> CliResult<Vec<Instance>> {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("stewdio-diff-{}-{nanos}", std::process::id()));
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&dir)?;
+    let result = commands::import_bytes(data, "live", &dir, false, false, false, None, None).and_then(|_| load_any(&dir));
+    let _ = fs::remove_dir_all(&dir);
+    result
+}
+
+/// (live place, current project), both prepared the way `upload` would see them.
+fn live_and_local(version: Option<u64>, profile: Option<&str>) -> CliResult<(Vec<Instance>, Vec<Instance>)> {
+    let project = Project::current()?;
+    if project.is_model() {
+        return Err(CliError::new(UNSUPPORTED, "only place projects can be compared with a live place"));
+    }
+    let mut local = load_any(&project.root)?;
+    let place = match project.file.roblox.place_id {
+        Some(p) => p,
+        None => upload::ask_id("Place ID")?,
+    };
+    let key = auth::current_key(profile).ok_or_else(|| {
+        CliError::new(AUTH, "Roblox authentication failed: no API key configured (run `stewdio auth login`)")
+    })?;
+    ui::step(&format!("Requesting place {place} ..."));
+    let mut live = as_pulled(&remote::download_place(place, version, &key)?)?;
+
+    // file:// references become asset ids on upload, so compare them that way
+    let ids = assets::Registry::load(&project.root).entries.iter().map(|(k, e)| (k.clone(), e.id)).collect();
+    assets::rewrite(&mut local, &assets::known_files(&project.root), &ids);
+    let database = api::Api::load();
+    api::process(database.as_ref(), &mut live, api::Mode::Normalize);
+    api::process(database.as_ref(), &mut local, api::Mode::Normalize);
+    println!("Comparing the live place (-) with this project (+)\n");
+    Ok((live, local))
+}
+
 pub fn run(a: DiffArgs) -> CliResult<()> {
-    let ra = load_any(&a.a)?;
-    let rb = load_any(&a.b)?;
+    let (ra, rb) = match (&a.a, &a.b) {
+        (Some(x), Some(y)) => (load_any(x)?, load_any(y)?),
+        _ => live_and_local(a.version, a.profile.as_deref())?,
+    };
     let mut sa = Side { items: BTreeMap::new(), ids: HashMap::new() };
     let mut sb = Side { items: BTreeMap::new(), ids: HashMap::new() };
     flatten(&ra, "", &mut sa);
@@ -151,7 +201,8 @@ pub fn run(a: DiffArgs) -> CliResult<()> {
                     if x.tags != y.tags {
                         lines.push(format!("Tags: [{}] -> [{}]", x.tags.join(", "), y.tags.join(", ")));
                     }
-                    if x.source != y.source {
+                    let lf = |s: &Option<String>| s.as_ref().map(|s| s.replace("\r\n", "\n"));
+                    if lf(&x.source) != lf(&y.source) {
                         let (ad, rm) = line_delta(x.source.as_deref().unwrap_or(""), y.source.as_deref().unwrap_or(""));
                         lines.push(format!("Source: +{ad} -{rm} line(s)"));
                     }

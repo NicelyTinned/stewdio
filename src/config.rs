@@ -20,6 +20,7 @@ pub const KEYS: &[(&str, &str, &str)] = &[
     ("templates.name", "baseplate|empty", "baseplate"),
     ("api.url", "url", DEFAULT_API_URL),
     ("api.max_age_days", "days", "30"),
+    ("editor.command", "builtin, system, or a command such as 'nvim $file'", "builtin"),
 ];
 
 pub struct Global {

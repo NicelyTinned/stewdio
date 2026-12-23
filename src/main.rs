@@ -3,6 +3,9 @@ mod assets;
 mod auth;
 mod commands;
 mod editor;
+mod editorcmd;
+mod net;
+mod serve;
 mod explorer;
 mod diff;
 mod history;
@@ -58,6 +61,7 @@ enum Command {
     /// Decompile a Roblox place or model file
     Decompile(commands::DecompileArgs),
     /// Upload a compiled place to Roblox
+    #[command(visible_alias = "push")]
     Upload(upload::UploadArgs),
     /// Validate a Stewdio project
     Validate(commands::ValidateArgs),
@@ -83,7 +87,7 @@ enum Command {
     From(remote::FromArgs),
     /// Replace this project's instances with the latest copy of its place
     Pull(remote::PullArgs),
-    /// Compare two place files or project directories
+    /// Compare two files or directories, or (with none) the live place with this project
     Diff(diff::DiffArgs),
     /// Print the instance hierarchy of the project
     Tree(inspect::TreeArgs),
@@ -95,6 +99,10 @@ enum Command {
     Assets(assets::AssetsArgs),
     /// Convert between Stewdio projects and Rojo projects
     Rojo(rojo::RojoArgs),
+    /// Serve the project to the Rojo Studio plugin with live sync
+    Serve(serve::ServeArgs),
+    /// Open one script in your editor
+    Edit(serve::EditArgs),
     /// Show the header and chunk table of a binary place/model (for diagnosing format problems)
     Chunks {
         /// A .rbxl or .rbxm file
@@ -142,6 +150,8 @@ fn run(cli: Cli) -> CliResult<()> {
         Command::Open => commands::open_built(),
         Command::Assets(a) => assets::run(a),
         Command::Rojo(a) => rojo::run(a),
+        Command::Serve(a) => serve::run(a),
+        Command::Edit(a) => serve::edit(a),
         Command::Chunks { file } => {
             let data = std::fs::read(&file)?;
             for line in rbxl::describe(&data).map_err(|e| error::CliError::new(error::PARSE, e))? {

@@ -8,6 +8,7 @@ use std::io;
 
 use crate::api::{self, Api, ApiProp};
 use crate::editor::{Editor, EditorEvent};
+use crate::editorcmd;
 use crate::error::*;
 use crate::model::*;
 use crate::project::Project;
@@ -15,7 +16,12 @@ use crate::tui::{self, st, Screen, Style, Term};
 use crate::{fsproj, ui, util};
 
 #[derive(Args)]
-pub struct ExplorerArgs {}
+pub struct ExplorerArgs {
+    /// Script editor for this run: builtin, system, or a command such as 'nvim $file'
+    /// (default: STEWDIO_EDITOR, then the editor.command setting)
+    #[arg(long)]
+    editor: Option<String>,
+}
 
 // ------------------------------------------------------------------ tree helpers
 
@@ -468,6 +474,9 @@ fn editable_text(v: &PropValue) -> Option<String> {
 }
 
 struct App {
+    editor: editorcmd::Choice,
+    /// Script waiting to be opened in the external editor by the event loop.
+    external: Option<String>,
     project: Project,
     roots: Vec<Instance>,
     rows: Vec<Row>,
@@ -522,6 +531,8 @@ impl App {
             open.insert(r.id.clone());
         }
         let mut a = App {
+            editor: editorcmd::Choice::Builtin,
+            external: None,
             project,
             roots,
             rows: Vec::new(),
@@ -706,8 +717,12 @@ impl App {
     fn open_editor(&mut self, id: &str) {
         if let Some(path) = find_path(&self.roots, id) {
             if let Some(inst) = get(&self.roots, &path) {
-                let ed = Editor::new(&inst.name, inst.source.as_deref().unwrap_or(""));
-                self.mode = Mode::Editor(Box::new(ed), id.to_string());
+                if self.editor == editorcmd::Choice::Builtin {
+                    let ed = Editor::new(&inst.name, inst.source.as_deref().unwrap_or(""));
+                    self.mode = Mode::Editor(Box::new(ed), id.to_string());
+                } else {
+                    self.external = Some(id.to_string());
+                }
             }
         }
     }
@@ -1346,8 +1361,29 @@ impl App {
         self.mode = Mode::Editor(ed, id);
     }
 
+    fn run_external(&mut self, id: &str) -> io::Result<()> {
+        let Some(inst) = find_path(&self.roots, id).and_then(|p| get(&self.roots, &p)) else {
+            return Ok(());
+        };
+        let (name, src) = (inst.name.clone(), inst.source.clone().unwrap_or_default());
+        let kind = script_kind(&inst.class).unwrap_or("module");
+        let choice = self.editor.clone();
+        match tui::suspend(|| editorcmd::edit_text(&choice, &name, kind, &src))? {
+            Ok(new) if new == src => self.say("Script unchanged"),
+            Ok(new) => {
+                self.apply_text(new, id);
+                self.say("Script updated (Ctrl+S writes the project to disk)");
+            }
+            Err(e) => self.fail(e),
+        }
+        Ok(())
+    }
+
     fn apply_editor(&mut self, ed: &Editor, id: &str) {
-        let text = ed.text();
+        self.apply_text(ed.text(), id);
+    }
+
+    fn apply_text(&mut self, text: String, id: &str) {
         if let Some(path) = find_path(&self.roots, id) {
             let changed = get(&self.roots, &path).map(|i| i.source.as_deref() != Some(text.as_str())).unwrap_or(false);
             if changed {
@@ -1617,7 +1653,7 @@ impl PRow {
     }
 }
 
-pub fn run(_a: ExplorerArgs) -> CliResult<()> {
+pub fn run(a: ExplorerArgs) -> CliResult<()> {
     let project = Project::current()?;
     let loaded = fsproj::load(&project.root, project.is_model());
     let errors = loaded.diags.iter().filter(|d| d.is_error).count();
@@ -1632,6 +1668,7 @@ pub fn run(_a: ExplorerArgs) -> CliResult<()> {
     }
     let database = Api::load();
     let mut app = App::new(project, loaded.roots, database);
+    app.editor = editorcmd::configured(a.editor.as_deref());
     let term = Term::enter().map_err(|e| CliError::new(GENERAL, format!("cannot start the terminal UI: {e}")))?;
     let result = event_loop(&mut app);
     drop(term);
@@ -1656,8 +1693,16 @@ fn event_loop(app: &mut App) -> io::Result<()> {
                 if app.on_key(k) {
                     return Ok(());
                 }
+                if let Some(id) = app.external.take() {
+                    app.run_external(&id)?;
+                }
             }
-            Event::Mouse(m) => app.on_mouse(m, w as usize, h as usize),
+            Event::Mouse(m) => {
+                app.on_mouse(m, w as usize, h as usize);
+                if let Some(id) = app.external.take() {
+                    app.run_external(&id)?;
+                }
+            }
             Event::Paste(s) => app.on_paste(s),
             _ => {}
         }

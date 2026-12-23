@@ -57,6 +57,12 @@ pub fn doctor() -> CliResult<()> {
     let has_key = cred::load(&profiles.default).is_some();
     check(has_key, "Roblox API key", &format!("profile '{}'", profiles.default));
 
+    match crate::editorcmd::configured(None) {
+        crate::editorcmd::Choice::Builtin => check(true, "script editor", "built-in"),
+        crate::editorcmd::Choice::System => check(true, "script editor", "system default"),
+        crate::editorcmd::Choice::Command(c) => check(true, "script editor", &c),
+    }
+
     match Project::current() {
         Ok(p) => {
             check(true, "project", &format!("'{}' ({}) at {}", p.file.project.name, p.file.project.kind, p.root.display()));

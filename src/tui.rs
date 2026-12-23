@@ -135,6 +135,16 @@ impl Term {
     }
 }
 
+/// Give the terminal back to another program while `f` runs, then take it over again.
+pub fn suspend<T>(f: impl FnOnce() -> T) -> io::Result<T> {
+    execute!(io::stdout(), cursor::Show, DisableBracketedPaste, DisableMouseCapture, LeaveAlternateScreen)?;
+    terminal::disable_raw_mode()?;
+    let out = f();
+    terminal::enable_raw_mode()?;
+    execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste, cursor::Hide)?;
+    Ok(out)
+}
+
 impl Drop for Term {
     fn drop(&mut self) {
         let _ = execute!(

@@ -323,7 +323,8 @@ impl Loader {
             (None, None) => "Folder".to_string(),
         };
         let mut inst = self.build_instance(meta.as_ref(), &default_class, &dirname, rel)?;
-        if let Some((_, src)) = init_src {
+        if let Some((k, src)) = init_src {
+            inst.file = Some(path.join(format!("init.{k}.lua")));
             inst.source = Some(src);
         }
         inst.children = children;
@@ -354,6 +355,7 @@ impl Loader {
         let default_class = class_for_kind(kind).unwrap_or("ModuleScript");
         let mut inst = self.build_instance(meta.as_ref(), default_class, name_stem, rel)?;
         inst.source = Some(src);
+        inst.file = Some(p.to_path_buf());
         // companion folder: `Name/` next to `Name.server.lua` holds the script's children
         let companion = dir.join(name_stem);
         if companion.is_dir() && !companion.join("Instance.data.hjson").is_file() {
@@ -448,7 +450,7 @@ impl Loader {
         }
 
         let id = id.unwrap_or_else(|| format!("auto:{rel}"));
-        Some(Instance { id, class, name, properties: props, tags, source, children: Vec::new() })
+        Some(Instance { id, class, name, properties: props, tags, source, children: Vec::new(), file: None })
     }
 }
 

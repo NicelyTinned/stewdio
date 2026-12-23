@@ -1,4 +1,4 @@
-# Stewdio v0.7
+# Stewdio v0.8
 
 A standalone Roblox place file toolkit: **decompile → edit → compile → upload**, no Roblox Studio required.
 
@@ -18,13 +18,16 @@ A standalone Roblox place file toolkit: **decompile → edit → compile → upl
 | `settings` | Edit `Project.toml` from the CLI (`list`, `get`, `set`, `unset`, `edit`, or interactive) |
 | `config` | Global settings |
 | `auth` | `login`, `logout`, `status`, `list`, `use <profile>` |
-| `upload` | Upload a place with Open Cloud (saved by default, `--publish` to go live) |
+| `upload` / `push` | Upload a place with Open Cloud (saved by default, `--publish` to go live) |
 | `revert` | Re-upload an earlier snapshot as a new version |
+| `diff` | Show how this project differs from the latest downloadable copy of its place |
 | `diff <a> <b>` | Compare two place/model files or project directories |
 | `tree`, `find <text>` | Print the hierarchy / search names, scripts and property values |
 | `open` | Compile and open the result in Roblox Studio (default program) |
 | `assets` | Manage `assets/`: `status`, `list`, `sync`, `forget` |
 | `rojo export` / `rojo import` | Convert between Stewdio and Rojo projects |
+| `serve [rojo project]` | Live sync to Studio through the Rojo plugin |
+| `edit <script>` | Open one script in your editor |
 | `clean`, `completions <shell>` | Remove build output / shell completions |
 
 ## Project layout
@@ -66,6 +69,36 @@ Assets API using your API key, records the result in `Assets.toml`, and rewrites
   converted the same way.
 - Changed images become new assets with new ids (Roblox cannot overwrite decals); Roblox moderation can reject uploads.
 
+## Live sync with the Rojo plugin
+
+    stewdio serve                      # the current Stewdio project (or ./default.project.json)
+    stewdio serve path/to/rojo-project # a Rojo project; no conversion needed
+
+Then press **Connect** in the Rojo Studio plugin. This needs **plugin 7.7 or newer** (protocol 5); Rojo itself does not
+need to be installed. Saved files are pushed to Studio. With the plugin's two-way sync on, edits to **existing script
+sources** are written back; property, name, new-instance and delete changes from Studio are not. `--read-only` turns
+write-back off.
+
+- By default, connecting never deletes Studio instances that are missing from the project. `--delete-unknown` mirrors the
+  project exactly (review the plugin's confirmation first). Files deleted *while connected* are removed either way.
+- `file://` references are sent with the ids already in `Assets.toml` (nothing is uploaded; run `assets sync` first).
+- Rojo projects: `servePort`, `serveAddress` (loopback only), `placeId`, `gameId`, `servePlaceIds`, `blockedPlaceIds`
+  and `globIgnorePaths` are honored.
+- Not served: attributes, and values Stewdio does not interpret. A file with a parse error pauses syncing until fixed.
+- The server listens on `127.0.0.1:34872` and has no password. Only use `--address` on a network you trust.
+
+## Script editor
+
+    stewdio config set editor.command 'nvim $file'          # quote it, or your shell expands $file
+    stewdio config set editor.command 'code --wait $file'
+    stewdio config set editor.command system                # the OS default program
+    stewdio config set editor.command builtin               # default
+
+`--editor` (on `explorer`, `edit`, `serve`) and `STEWDIO_EDITOR` override it. The command runs directly, not through a
+shell. It is deliberately **not** read from `Project.toml`, so a downloaded project cannot run programs. The explorer
+edits a temporary copy and takes the result when the editor exits (GUI editors that return at once: press Enter when
+done); Ctrl+S in the explorer then saves the project. `edit` and the plugin's "open scripts externally" edit the real file.
+
 ## Rojo conversion
 
     stewdio rojo export [--output DIR] [--resolve-assets]   # Stewdio project -> default.project.json + src/
@@ -74,8 +107,8 @@ Assets API using your API key, records the result in `Assets.toml`, and rewrites
 Export writes scripts as `.server.lua` / `.client.lua` / `.lua` (with `init.*` for scripts that have children), folders as
 directories, and every other instance as a `.model.json`. Import understands `$className`, `$path`, `$properties`,
 `init.*` files, `.meta.json`, `.model.json`, `.rbxm(x)` and `.txt`; run `stewdio api update` first so enum names and other
-loosely written Rojo values get their proper types. Not converted: tags and attributes, Ref properties, nested project
-files, `.json`/`.csv`/`.toml` data files.
+loosely written Rojo values get their proper types. Nested project files and `.json`/`.toml` data files
+(as ModuleScripts) are imported. Not converted: attributes, Ref properties, `.csv` files; `export` also drops tags.
 
 ## Metadata format
 
