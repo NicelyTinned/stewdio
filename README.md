@@ -1,4 +1,4 @@
-# Stewdio v0.9
+# Stewdio v0.10
 
 A standalone Roblox place file toolkit: **decompile → edit → compile → upload**, no Roblox Studio required.
 
@@ -189,7 +189,8 @@ Options: `--name`, `--path`, `--version <n>`, `--no-scripts`, `--profile`. The p
 Two panes (stacked on narrow terminals) with a highlighted source preview for scripts. The top bar (click it, or press
 `m` / `F10`) has File, Edit, View, Project, Tools and Help menus. Project and Tools run commands such as compile,
 upload and pull without closing the explorer (unsaved changes are saved first, after asking), and Tools > Run command
-takes any other one. `serve` and `watch` still need their own terminal. `/` filters live (`:Part` by
+takes any other one. Output appears in a window inside the explorer, with a line for answering prompts; `Ctrl+C` stops
+the command (this is how you end `serve` or `watch`). `/` filters live (`:Part` by
 class), `Ctrl+K` opens the command palette, `?` lists every key. Enter opens a script or expands, Space or right-click
 opens the actions menu, double-click opens. `Ctrl+Z`/`Ctrl+Y` undo and redo, `F5` reloads from disk, and saving asks
 before overwriting files that changed outside the explorer. Expanded folders and the selection are remembered.
@@ -208,7 +209,9 @@ before overwriting files that changed outside the explorer. Expanded folders and
 | `Tab` | Switch between tree and properties |
 | `Ctrl+S` `Ctrl+Z` `Ctrl+Y` | Save, undo, redo |
 
-The built-in script editor has Luau highlighting, block-balance diagnostics, auto-indent, find and undo; `Ctrl+X` exits
+The built-in script editor has Luau highlighting (including `const`, `export`, `type` and interpolated strings), autocomplete
+(`Tab` accepts), block closing on Enter, bracket pairing, selection, clipboard, comment toggle, find and replace, go to
+line, undo/redo and block-balance diagnostics (`F1` lists the keys); `Ctrl+X` exits
 and `Ctrl+S` applies without leaving. The properties pane lists every savable property of the class, grouped by category.
 Unset ones show their default in grey; Enter sets one (enum names such as `Wood` work) and `r` / Delete resets it. This
 needs `stewdio api update`; without it only set properties are listed. Saving moves the old instance folders to

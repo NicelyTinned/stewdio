@@ -12,6 +12,7 @@ use crate::editorcmd;
 use crate::error::*;
 use crate::model::*;
 use crate::project::Project;
+use crate::runner::Console;
 use crate::tui::{self, st, Screen, Style, Term};
 use crate::{fsproj, ui, util};
 
@@ -237,6 +238,8 @@ enum Mode {
     Help,
     /// An open top bar menu: which one, and the highlighted entry.
     Bar(usize, usize),
+    /// A stewdio command running inside the TUI.
+    Console(Box<Console>),
 }
 
 #[derive(Clone)]
@@ -490,8 +493,6 @@ struct App {
     editor: editorcmd::Choice,
     /// Script waiting to be opened in the external editor by the event loop.
     external: Option<String>,
-    /// Stewdio command waiting to be run by the event loop.
-    pending: Option<Vec<String>>,
     /// Set when Quit is chosen with the mouse.
     quit: bool,
     project: Project,
@@ -531,7 +532,6 @@ impl App {
         let mut a = App {
             editor: editorcmd::Choice::Builtin,
             external: None,
-            pending: None,
             quit: false,
             project,
             roots,
@@ -1236,10 +1236,8 @@ impl App {
         match args.first().map(String::as_str) {
             None => {}
             Some("explorer") => self.fail("The explorer is already open"),
-            Some(c @ ("serve" | "watch")) => {
-                let msg = format!("'{c}' runs until stopped; start it in a second terminal");
-                self.fail(msg);
-            }
+            Some("edit") => self.fail("Open the script from the tree instead"),
+            Some("settings") if args.get(1).is_some_and(|a| a == "edit") => self.fail("Use Project settings in the File menu instead"),
             Some(_) if self.dirty => {
                 let msg = if self.disk_stamp() != self.stamp {
                     "Files also changed on disk. Overwrite them with your changes, then run the command?"
@@ -1248,46 +1246,52 @@ impl App {
                 };
                 self.mode = Mode::Confirm(msg.into(), ConfirmKind::Run(args));
             }
-            Some(_) => self.pending = Some(args),
+            Some(_) => self.start_tool(args),
         }
     }
 
-    /// Run a command in the normal terminal, then pick up whatever it changed.
-    fn run_tool(&mut self, args: &[String]) -> io::Result<()> {
-        let root = self.project.root.clone();
-        let shown = format!("stewdio {}", args.join(" "));
-        let result = tui::suspend(|| {
-            println!("\n> {shown}\n");
-            let status = std::env::current_exe()
-                .and_then(|exe| std::process::Command::new(exe).args(args).current_dir(&root).status());
-            if let Err(e) = &status {
-                ui::error(&format!("cannot run the command: {e}"));
-            }
-            println!("\nPress Enter to return to the explorer");
-            let _ = io::stdin().read_line(&mut String::new());
-            status
-        })?;
+    fn start_tool(&mut self, args: Vec<String>) {
+        match Console::start(args, &self.project.root) {
+            Ok(c) => self.mode = Mode::Console(Box::new(c)),
+            Err(e) => self.fail(format!("Cannot run the command: {e}")),
+        }
+    }
 
-        match Project::load(&root) {
+    /// Pick up whatever a finished command changed.
+    fn after_tool(&mut self, args: &[String], ok: bool) {
+        match Project::load(&self.project.root) {
             Ok(p) => self.project = p,
-            Err(e) => {
-                self.fail(e.message);
-                return Ok(());
-            }
+            Err(e) => return self.fail(e.message),
         }
         self.api = Api::load();
         if self.disk_stamp() != self.stamp {
             self.clip = None;
             self.reload();
             if self.status_err {
-                return Ok(());
+                return;
             }
         }
-        match result {
-            Ok(s) if s.success() => self.say(format!("Finished: {shown}")),
-            _ => self.fail(format!("Failed: {shown}")),
+        let shown = format!("stewdio {}", args.join(" "));
+        if ok {
+            self.say(format!("Finished: {shown}"));
+        } else {
+            self.fail(format!("Failed: {shown}"));
         }
-        Ok(())
+    }
+
+    fn close_console(&mut self, console: Box<Console>) {
+        self.after_tool(&console.args, console.done == Some(true));
+    }
+
+    fn console_running(&self) -> bool {
+        matches!(&self.mode, Mode::Console(c) if c.done.is_none())
+    }
+
+    fn tick(&mut self) -> bool {
+        match &mut self.mode {
+            Mode::Console(c) => c.tick(),
+            _ => false,
+        }
     }
 
     // ------------------------------------------------------------ input
@@ -1304,6 +1308,13 @@ impl App {
             Mode::Palette(q, sel) => return self.key_palette(q, sel, k),
             Mode::Help => {}
             Mode::Bar(menu, sel) => return self.key_bar(menu, sel, k),
+            Mode::Console(mut c) => {
+                if c.on_key(k) {
+                    self.close_console(c);
+                } else {
+                    self.mode = Mode::Console(c);
+                }
+            }
         }
         false
     }
@@ -1525,7 +1536,7 @@ impl App {
                 if k.code == KeyCode::Char('y') {
                     self.save();
                     if !self.dirty {
-                        self.pending = Some(args);
+                        self.start_tool(args);
                     }
                 } else if !no {
                     self.mode = Mode::Confirm(msg, ConfirmKind::Run(args));
@@ -1601,6 +1612,7 @@ impl App {
     fn on_paste(&mut self, s: String) {
         match &mut self.mode {
             Mode::Editor(ed, _) => ed.on_paste(&s),
+            Mode::Console(c) => c.on_paste(&s),
             Mode::Filter(_) => {
                 let q = self.filter.clone().unwrap_or_default() + s.trim();
                 self.set_filter(q);
@@ -1687,6 +1699,16 @@ fn event_loop(app: &mut App) -> io::Result<()> {
         let mut scr = Screen::new(w as usize, h as usize);
         app.draw(&mut scr);
         scr.flush(&mut out)?;
+        if app.console_running() {
+            let mut changed = false;
+            while !changed && !event::poll(std::time::Duration::from_millis(80))? {
+                changed = app.tick();
+            }
+            app.tick();
+            if !event::poll(std::time::Duration::ZERO)? {
+                continue;
+            }
+        }
         match event::read()? {
             Event::Key(k) => {
                 if k.kind == KeyEventKind::Release {
@@ -1710,9 +1732,6 @@ fn event_loop(app: &mut App) -> io::Result<()> {
         }
         if let Some(id) = app.external.take() {
             app.run_external(&id)?;
-        }
-        if let Some(args) = app.pending.take() {
-            app.run_tool(&args)?;
         }
     }
 }

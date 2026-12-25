@@ -500,6 +500,16 @@ impl App {
             ed.on_mouse(m);
             return;
         }
+        if matches!(self.mode, Mode::Console(_)) {
+            if let Mode::Console(mut c) = std::mem::replace(&mut self.mode, Mode::Normal) {
+                if c.on_mouse(m, h) {
+                    self.close_console(c);
+                } else {
+                    self.mode = Mode::Console(c);
+                }
+            }
+            return;
+        }
         let (x, y) = (m.column as usize, m.row as usize);
         let left = matches!(m.kind, MouseEventKind::Down(MouseButton::Left));
         let right = matches!(m.kind, MouseEventKind::Down(MouseButton::Right));
@@ -735,6 +745,10 @@ impl App {
     pub fn draw(&mut self, scr: &mut Screen) {
         if let Mode::Editor(ed, _) = &mut self.mode {
             ed.draw(scr);
+            return;
+        }
+        if let Mode::Console(c) = &mut self.mode {
+            c.draw(scr);
             return;
         }
         let (w, h) = (scr.w, scr.h);

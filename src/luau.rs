@@ -22,9 +22,13 @@ const KEYWORDS: &[&str] = &[
     "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
 ];
 
+/// Words that are only keywords when they introduce a declaration.
+const CONTEXTUAL: &[&str] = &["const", "export", "type"];
+
 const BUILTINS: &[&str] = &[
     "print", "warn", "error", "assert", "pairs", "ipairs", "next", "select", "tostring", "tonumber",
-    "type", "typeof", "require", "pcall", "xpcall", "spawn", "delay", "wait", "task", "game",
+    "type", "typeof", "require", "pcall", "xpcall", "vector", "gcinfo", "newproxy", "loadstring", "plugin", "DateTime",
+    "RaycastParams", "OverlapParams", "PhysicalProperties", "SharedTable", "spawn", "delay", "wait", "task", "game",
     "workspace", "script", "Instance", "Vector3", "Vector2", "CFrame", "Color3", "UDim2", "UDim",
     "Enum", "math", "string", "table", "os", "coroutine", "bit32", "utf8", "debug", "setmetatable",
     "getmetatable", "rawget", "rawset", "rawequal", "unpack", "shared", "tick", "time", "Random",
@@ -129,6 +133,9 @@ pub fn lex_line(chars: &[char], carry: Carry) -> (Vec<Tok>, Carry) {
             }
             let end = i.min(n);
             mark(&mut out, st, end, Tok::Str);
+            if c == '`' {
+                highlight_interpolation(chars, st + 1, end, &mut out);
+            }
             i = end;
             continue;
         }
@@ -162,7 +169,13 @@ pub fn lex_line(chars: &[char], carry: Carry) -> (Vec<Tok>, Carry) {
                 i += 1;
             }
             let w: String = chars[st..i].iter().collect();
-            let t = if KEYWORDS.contains(&w.as_str()) {
+            let member = st > 0 && (chars[st - 1] == '.' && !(st > 1 && chars[st - 2] == '.') || chars[st - 1] == ':');
+            let next = chars[i..].iter().find(|c| !c.is_whitespace());
+            let declares = !member
+                && CONTEXTUAL.contains(&w.as_str())
+                && chars.get(i) == Some(&' ')
+                && next.is_some_and(|c| c.is_alphabetic() || *c == '_');
+            let t = if declares || KEYWORDS.contains(&w.as_str()) {
                 Tok::Keyword
             } else if BUILTINS.contains(&w.as_str()) {
                 Tok::Builtin
@@ -172,12 +185,55 @@ pub fn lex_line(chars: &[char], carry: Carry) -> (Vec<Tok>, Carry) {
             mark(&mut out, st, i, t);
             continue;
         }
-        if "+-*/%^#=~<>".contains(c) {
+        if c == '@' {
+            let st = i;
+            i += 1;
+            while i < n && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            mark(&mut out, st, i, Tok::Builtin);
+            continue;
+        }
+        if "+-*/%^#=~<>&|?".contains(c) {
             out[i] = Tok::Op;
         }
         i += 1;
     }
     (out, Carry::None)
+}
+
+/// Colour the `{expressions}` inside a backtick string as code.
+fn highlight_interpolation(chars: &[char], from: usize, to: usize, out: &mut [Tok]) {
+    let mut i = from;
+    while i < to {
+        if chars[i] == '\\' {
+            i += 2;
+            continue;
+        }
+        if chars[i] == '{' {
+            let mut depth = 1;
+            let mut j = i + 1;
+            while j < to {
+                match chars[j] {
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 {
+                    break;
+                }
+                j += 1;
+            }
+            if depth == 0 {
+                let (inner, _) = lex_line(&chars[i + 1..j], Carry::None);
+                out[i + 1..j].copy_from_slice(&inner);
+                out[i] = Tok::Op;
+                out[j] = Tok::Op;
+                i = j;
+            }
+        }
+        i += 1;
+    }
 }
 
 pub struct Diag {
@@ -189,8 +245,16 @@ const EXPR_PREV: &[&str] = &[
     "=", "(", ",", "return", "{", "[", "+", "-", "*", "/", "%", "^", "and", "or", "not", "<", ">", "~", ".", ":",
 ];
 
+/// A block that has not been closed: its keyword and the line it starts on.
+pub type Open = (&'static str, usize);
+
 /// Very small structural check: unbalanced `function/if/do/repeat` blocks.
 pub fn diagnostics(lines: &[String]) -> Vec<Diag> {
+    analyze(lines).1
+}
+
+/// The blocks still open after the last line (innermost last), and the problems found.
+pub fn analyze(lines: &[String]) -> (Vec<Open>, Vec<Diag>) {
     let mut diags: Vec<Diag> = Vec::new();
     let mut stack: Vec<(&'static str, usize)> = Vec::new();
     let mut carry = Carry::None;
@@ -264,7 +328,7 @@ pub fn diagnostics(lines: &[String]) -> Vec<Diag> {
         diags.push(Diag { line: *l, msg: format!("unclosed '{k}'") });
     }
     diags.sort_by_key(|d| d.line);
-    diags
+    (stack, diags)
 }
 
 #[cfg(test)]
@@ -296,6 +360,18 @@ mod tests {
     fn balanced_code_is_clean() {
         let d = diagnostics(&lines("local function f(a)\n  if a then\n    for i = 1, 3 do print(i) end\n  end\n  local y = if a then 1 else 2\nend\nrepeat x() until true"));
         assert!(d.is_empty(), "{:?}", d.iter().map(|x| x.msg.clone()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn recent_syntax() {
+        for src in ["const x = 1", "export type T = number", "type T = string"] {
+            let chars: Vec<char> = src.chars().collect();
+            assert_eq!(lex_line(&chars, Carry::None).0[0], Tok::Keyword, "{src}");
+        }
+        let chars: Vec<char> = "type(x)".chars().collect();
+        assert_eq!(lex_line(&chars, Carry::None).0[0], Tok::Builtin);
+        let chars: Vec<char> = "`a {1} b`".chars().collect();
+        assert_eq!(lex_line(&chars, Carry::None).0[4], Tok::Number);
     }
 
     #[test]

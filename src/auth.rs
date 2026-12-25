@@ -92,6 +92,13 @@ pub fn current_key(profile: Option<&str>) -> Option<String> {
 fn prompt_secret(prompt: &str) -> Result<String, String> {
     print!("{prompt}");
     let _ = io::stdout().flush();
+    // Piped input (such as the explorer's command window) has no echo to turn off.
+    if !io::IsTerminal::is_terminal(&io::stdin()) {
+        let mut line = String::new();
+        io::stdin().lock().read_line(&mut line).map_err(|e| e.to_string())?;
+        println!();
+        return Ok(line.trim().to_string());
+    }
     if cfg!(windows) {
         let out = Command::new("powershell")
             .args([

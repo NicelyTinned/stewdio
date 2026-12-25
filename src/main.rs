@@ -29,6 +29,7 @@ mod publish;
 mod rbxl;
 mod remote;
 mod rojo;
+mod runner;
 mod rbxlx;
 mod ui;
 mod upload;
