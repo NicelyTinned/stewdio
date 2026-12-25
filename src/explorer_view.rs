@@ -28,13 +28,14 @@ pub struct Layout {
 
 /// Side by side on wide terminals, stacked on narrow ones; scripts get a source preview.
 pub fn layout(w: usize, h: usize, script: bool) -> Layout {
-    let body = h.saturating_sub(2);
+    // title, menu bar, panels, footer
+    let body = h.saturating_sub(3);
     let (tree, mut right) = if w >= 90 {
         let tw = (w * 42 / 100).clamp(36, 64);
-        (Rect { x: 0, y: 1, w: tw, h: body }, Rect { x: tw, y: 1, w: w - tw, h: body })
+        (Rect { x: 0, y: 2, w: tw, h: body }, Rect { x: tw, y: 2, w: w - tw, h: body })
     } else {
         let th = body * 55 / 100;
-        (Rect { x: 0, y: 1, w, h: th }, Rect { x: 0, y: 1 + th, w, h: body - th })
+        (Rect { x: 0, y: 2, w, h: th }, Rect { x: 0, y: 2 + th, w, h: body - th })
     };
     let mut preview = Rect::default();
     if script && right.h >= 18 {
@@ -106,6 +107,12 @@ pub enum Cmd {
     Reload,
     Help,
     Quit,
+    FindNext,
+    Palette,
+    Menu,
+    /// Ask for any stewdio command line.
+    Prompt,
+    Run(&'static [&'static str]),
 }
 
 const COMMANDS: &[(&str, &str, Cmd)] = &[
@@ -126,6 +133,8 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("Collapse all", "-", Cmd::CollapseAll),
     ("Reload from disk", "F5", Cmd::Reload),
     ("Keyboard help", "?", Cmd::Help),
+    ("Open menu bar", "m", Cmd::Menu),
+    ("Run a stewdio command", "", Cmd::Prompt),
     ("Quit", "q", Cmd::Quit),
 ];
 
@@ -133,7 +142,84 @@ fn palette_matches(query: &str) -> Vec<&'static (&'static str, &'static str, Cmd
     COMMANDS.iter().filter(|c| fuzzy(query, c.0).is_some()).collect()
 }
 
+type Entry = (&'static str, &'static str, Cmd);
+
+/// The top bar. Titles must fit in 40 columns.
+const BAR_MENUS: &[(&str, &[Entry])] = &[
+    ("File", &[
+        ("Save", "Ctrl+S", Cmd::Save),
+        ("Reload from disk", "F5", Cmd::Reload),
+        ("Project settings", "", Cmd::Run(&["settings"])),
+        ("Quit", "q", Cmd::Quit),
+    ]),
+    ("Edit", &[
+        ("Undo", "Ctrl+Z", Cmd::Undo),
+        ("Redo", "Ctrl+Y", Cmd::Redo),
+        ("Cut", "x", Cmd::Act(Action::Cut)),
+        ("Copy", "c", Cmd::Act(Action::Copy)),
+        ("Paste", "Ctrl+P", Cmd::Act(Action::Paste)),
+        ("Duplicate", "Ctrl+D", Cmd::Act(Action::Duplicate)),
+        ("Delete", "d", Cmd::Act(Action::Delete)),
+        ("Rename", "r", Cmd::Act(Action::Rename)),
+        ("Insert child", "i", Cmd::Act(Action::Insert)),
+        ("Add sibling below", "a", Cmd::Act(Action::Add)),
+        ("Open script / props", "e", Cmd::Act(Action::Edit)),
+    ]),
+    ("View", &[
+        ("Filter", "/", Cmd::Filter),
+        ("Find next", "n", Cmd::FindNext),
+        ("Expand all", "*", Cmd::ExpandAll),
+        ("Collapse all", "-", Cmd::CollapseAll),
+        ("Command palette", "Ctrl+K", Cmd::Palette),
+    ]),
+    ("Project", &[
+        ("Compile", "", Cmd::Run(&["compile"])),
+        ("Validate", "", Cmd::Run(&["validate"])),
+        ("Open in Studio", "", Cmd::Run(&["open"])),
+        ("Upload (save only)", "", Cmd::Run(&["upload"])),
+        ("Upload and publish", "", Cmd::Run(&["upload", "--publish"])),
+        ("Pull from Roblox", "", Cmd::Run(&["pull"])),
+        ("Diff with live place", "", Cmd::Run(&["diff"])),
+        ("Project info", "", Cmd::Run(&["info"])),
+    ]),
+    ("Tools", &[
+        ("Run command…", "", Cmd::Prompt),
+        ("Install packages", "", Cmd::Run(&["stewally", "install"])),
+        ("Update API data", "", Cmd::Run(&["api", "update"])),
+        ("Log in (API key)", "", Cmd::Run(&["auth", "login"])),
+        ("Doctor", "", Cmd::Run(&["doctor"])),
+    ]),
+    ("Help", &[("Keyboard help", "?", Cmd::Help)]),
+];
+
+/// (start column, width) of each title in the top bar.
+fn bar_spans() -> Vec<(usize, usize)> {
+    let mut x = 0;
+    BAR_MENUS
+        .iter()
+        .map(|(name, _)| {
+            let span = (x, name.chars().count() + 2);
+            x += span.1;
+            span
+        })
+        .collect()
+}
+
+/// Where the open menu is drawn, border included.
+fn dropdown(menu: usize, sw: usize, sh: usize) -> (usize, usize, usize, usize) {
+    let items = BAR_MENUS[menu].1;
+    let w = items.iter().map(|e| e.0.chars().count() + e.1.chars().count()).max().unwrap_or(0) + 6;
+    let h = items.len().min(sh.saturating_sub(5)) + 2;
+    (bar_spans()[menu].0.min(sw.saturating_sub(w)), 2, w, h)
+}
+
+/// First visible entry when the menu is taller than the screen.
+fn dropdown_top(sel: usize, box_h: usize) -> usize {
+    (sel + 1).saturating_sub(box_h.saturating_sub(2))
+}
+
 const HELP: &[(&str, &str)] = &[
+    ("m  F10", "top bar menus"),
     ("↑ ↓  j k", "move"),
     ("← →  h l", "collapse / expand"),
     ("Enter", "open script, or expand"),
@@ -275,7 +361,28 @@ impl App {
             }
             Cmd::Help => self.mode = Mode::Help,
             Cmd::Quit => return self.try_quit(),
+            Cmd::FindNext => self.search_next(),
+            Cmd::Palette => self.mode = Mode::Palette(String::new(), 0),
+            Cmd::Menu => self.mode = Mode::Bar(0, 0),
+            Cmd::Prompt => self.prompt("Run: stewdio …", "", Purpose::Run),
+            Cmd::Run(args) => self.request_tool(args.iter().map(|a| a.to_string()).collect()),
         }
+        false
+    }
+
+    pub fn key_bar(&mut self, mut menu: usize, mut sel: usize, k: KeyEvent) -> bool {
+        let n = BAR_MENUS.len();
+        let len = BAR_MENUS[menu].1.len();
+        match k.code {
+            KeyCode::Esc | KeyCode::F(10) | KeyCode::Char('m') => return false,
+            KeyCode::Enter | KeyCode::Char(' ') => return self.run_command(BAR_MENUS[menu].1[sel].2),
+            KeyCode::Left | KeyCode::Char('h') => (menu, sel) = ((menu + n - 1) % n, 0),
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => (menu, sel) = ((menu + 1) % n, 0),
+            KeyCode::Up | KeyCode::Char('k') => sel = (sel + len - 1) % len,
+            KeyCode::Down | KeyCode::Char('j') => sel = (sel + 1) % len,
+            _ => {}
+        }
+        self.mode = Mode::Bar(menu, sel);
         false
     }
 
@@ -401,6 +508,34 @@ impl App {
             MouseEventKind::ScrollDown => 3,
             _ => 0,
         };
+        let title = (y == 1).then(|| bar_spans().iter().position(|&(at, len)| x >= at && x < at + len)).flatten();
+        if let Mode::Bar(menu, sel) = self.mode {
+            let (bx, by, bw, bh) = dropdown(menu, w, h);
+            let inside = x > bx && x < bx + bw - 1 && y > by && y < by + bh - 1;
+            if wheel != 0 {
+                let last = BAR_MENUS[menu].1.len() - 1;
+                self.mode = Mode::Bar(menu, (sel as isize + wheel.signum()).clamp(0, last as isize) as usize);
+            } else if left || right {
+                self.mode = Mode::Normal;
+                if let Some(t) = title {
+                    if t != menu {
+                        self.mode = Mode::Bar(t, 0);
+                    }
+                } else if inside {
+                    let i = dropdown_top(sel, bh) + y - by - 1;
+                    if let Some(e) = BAR_MENUS[menu].1.get(i) {
+                        if self.run_command(e.2) {
+                            self.quit = true;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if let (true, true, Some(t)) = (left, matches!(self.mode, Mode::Normal), title) {
+            self.mode = Mode::Bar(t, 0);
+            return;
+        }
         if let Mode::Menu(menu) = &self.mode {
             if left || right {
                 let (bx, by, bw, bh) = popup_geom(w, h, 30, menu.items.len() + 2);
@@ -630,6 +765,12 @@ impl App {
             scr.text(x + 3, 0, &shown, st(Color::AnsiValue(246), tui::BAR.bg), room);
         }
 
+        scr.fill(0, 1, w, 1, tui::BOX);
+        for (i, (&(at, len), (name, _))) in bar_spans().iter().zip(BAR_MENUS).enumerate() {
+            let s = if matches!(self.mode, Mode::Bar(m, _) if m == i) { tui::BOX_SEL } else { tui::BOX };
+            scr.text(at, 1, &format!(" {name} "), s, len);
+        }
+
         self.draw_tree(scr, l.tree);
         self.draw_props(scr, l.props);
         if l.preview.h > 0 {
@@ -654,11 +795,23 @@ impl App {
         } else if self.focus == Focus::Props {
             hints(scr, y, &[("Enter", "edit"), ("r", "reset"), ("Tab", "tree"), ("Ctrl+S", "save"), ("?", "help")]);
         } else {
-            hints(scr, y, &[("?", "help"), ("Enter", "open"), ("/", "filter"), ("Ctrl+K", "commands"), ("Ctrl+S", "save"), ("Space", "actions"), ("q", "quit")]);
+            hints(scr, y, &[("?", "help"), ("m", "menu"), ("Enter", "open"), ("/", "filter"), ("Ctrl+K", "commands"), ("Ctrl+S", "save"), ("Space", "actions"), ("q", "quit")]);
         }
 
         // overlays
         match &self.mode {
+            Mode::Bar(menu, sel) => {
+                let (bx, by, bw, bh) = dropdown(*menu, w, h);
+                let (ix, iy, iw, ih) = scr.boxed(bx, by, bw, bh, "", tui::BOX);
+                let top = dropdown_top(*sel, bh);
+                for (row, e) in BAR_MENUS[*menu].1.iter().skip(top).take(ih).enumerate() {
+                    let s = if row + top == *sel { tui::BOX_SEL } else { tui::BOX };
+                    scr.fill(ix, iy + row, iw, 1, s);
+                    scr.text(ix + 1, iy + row, e.0, s, iw.saturating_sub(1));
+                    let len = e.1.chars().count();
+                    scr.text((ix + iw).saturating_sub(len + 1), iy + row, e.1, s, len);
+                }
+            }
             Mode::Menu(m) => {
                 let (ix, iy, iw) = popup(scr, 30, m.items.len() + 2, "Actions", tui::BOX);
                 for (i, (_, label)) in m.items.iter().enumerate() {
@@ -733,9 +886,26 @@ mod tests {
         for (w, h) in [(40, 12), (80, 24), (120, 40), (200, 60)] {
             let l = layout(w, h, true);
             for r in [l.tree, l.props, l.preview] {
-                assert!(r.x + r.w <= w && r.y + r.h <= h - 1, "{w}x{h}");
+                assert!(r.x + r.w <= w && r.y >= 2 || r.h == 0, "{w}x{h}");
+                assert!(r.y + r.h <= h - 1, "{w}x{h}");
             }
-            assert_eq!(l.props.h + l.preview.h + if w >= 90 { 0 } else { l.tree.h }, h - 2);
+            assert_eq!(l.props.h + l.preview.h + if w >= 90 { 0 } else { l.tree.h }, h - 3);
         }
+    }
+
+    #[test]
+    fn top_bar_fits_small_terminals() {
+        let (at, len) = *bar_spans().last().unwrap();
+        assert!(at + len <= 40);
+        for menu in 0..BAR_MENUS.len() {
+            let (x, y, w, h) = dropdown(menu, 40, 12);
+            assert!(x + w <= 40 && y + h < 12, "{}", BAR_MENUS[menu].0);
+        }
+    }
+
+    #[test]
+    fn typed_commands_are_split() {
+        assert_eq!(split_args("stewally add a/b  --as 'My Lib'"), ["stewally", "add", "a/b", "--as", "My Lib"]);
+        assert!(split_args("   ").is_empty());
     }
 }

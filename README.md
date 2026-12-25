@@ -186,7 +186,10 @@ Options: `--name`, `--path`, `--version <n>`, `--no-scripts`, `--profile`. The p
 
     stewdio explorer
 
-Two panes (stacked on narrow terminals) with a highlighted source preview for scripts. `/` filters live (`:Part` by
+Two panes (stacked on narrow terminals) with a highlighted source preview for scripts. The top bar (click it, or press
+`m` / `F10`) has File, Edit, View, Project, Tools and Help menus. Project and Tools run commands such as compile,
+upload and pull without closing the explorer (unsaved changes are saved first, after asking), and Tools > Run command
+takes any other one. `serve` and `watch` still need their own terminal. `/` filters live (`:Part` by
 class), `Ctrl+K` opens the command palette, `?` lists every key. Enter opens a script or expands, Space or right-click
 opens the actions menu, double-click opens. `Ctrl+Z`/`Ctrl+Y` undo and redo, `F5` reloads from disk, and saving asks
 before overwriting files that changed outside the explorer. Expanded folders and the selection are remembered.
@@ -194,6 +197,7 @@ before overwriting files that changed outside the explorer. Expanded folders and
 | Key | Action |
 |---|---|
 | `?` / `Ctrl+K` | Help / command palette |
+| `m` / `F10` | Top bar menus |
 | Arrows or `h j k l` | Move, collapse, expand |
 | `Enter` / `Space` | Open script or expand / actions menu |
 | `e` `r` `i` `a` | Edit, rename, insert child, add sibling |

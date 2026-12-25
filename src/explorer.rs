@@ -206,6 +206,7 @@ enum Purpose {
     Insert(Option<String>),
     Add(String),
     Tags(String),
+    Run,
 }
 
 struct Input {
@@ -220,6 +221,8 @@ enum ConfirmKind {
     Quit,
     Overwrite,
     Reload,
+    /// Save, then run this stewdio command.
+    Run(Vec<String>),
 }
 
 enum Mode {
@@ -232,6 +235,8 @@ enum Mode {
     Filter(String),
     Palette(String, usize),
     Help,
+    /// An open top bar menu: which one, and the highlighted entry.
+    Bar(usize, usize),
 }
 
 #[derive(Clone)]
@@ -485,6 +490,10 @@ struct App {
     editor: editorcmd::Choice,
     /// Script waiting to be opened in the external editor by the event loop.
     external: Option<String>,
+    /// Stewdio command waiting to be run by the event loop.
+    pending: Option<Vec<String>>,
+    /// Set when Quit is chosen with the mouse.
+    quit: bool,
     project: Project,
     roots: Vec<Instance>,
     rows: Vec<Row>,
@@ -522,6 +531,8 @@ impl App {
         let mut a = App {
             editor: editorcmd::Choice::Builtin,
             external: None,
+            pending: None,
+            quit: false,
             project,
             roots,
             rows: Vec::new(),
@@ -1211,7 +1222,72 @@ impl App {
             }
             Purpose::Insert(parent) => self.insert(parent, &text),
             Purpose::Add(id) => self.add_below(id, &text),
+            Purpose::Run => self.request_tool(split_args(&text)),
         }
+    }
+
+    // ------------------------------------------------------------ stewdio commands
+
+    /// Commands read the project from disk, so unsaved changes are saved first.
+    fn request_tool(&mut self, mut args: Vec<String>) {
+        if args.first().is_some_and(|a| a == "stewdio") {
+            args.remove(0);
+        }
+        match args.first().map(String::as_str) {
+            None => {}
+            Some("explorer") => self.fail("The explorer is already open"),
+            Some(c @ ("serve" | "watch")) => {
+                let msg = format!("'{c}' runs until stopped; start it in a second terminal");
+                self.fail(msg);
+            }
+            Some(_) if self.dirty => {
+                let msg = if self.disk_stamp() != self.stamp {
+                    "Files also changed on disk. Overwrite them with your changes, then run the command?"
+                } else {
+                    "Save your changes, then run the command?"
+                };
+                self.mode = Mode::Confirm(msg.into(), ConfirmKind::Run(args));
+            }
+            Some(_) => self.pending = Some(args),
+        }
+    }
+
+    /// Run a command in the normal terminal, then pick up whatever it changed.
+    fn run_tool(&mut self, args: &[String]) -> io::Result<()> {
+        let root = self.project.root.clone();
+        let shown = format!("stewdio {}", args.join(" "));
+        let result = tui::suspend(|| {
+            println!("\n> {shown}\n");
+            let status = std::env::current_exe()
+                .and_then(|exe| std::process::Command::new(exe).args(args).current_dir(&root).status());
+            if let Err(e) = &status {
+                ui::error(&format!("cannot run the command: {e}"));
+            }
+            println!("\nPress Enter to return to the explorer");
+            let _ = io::stdin().read_line(&mut String::new());
+            status
+        })?;
+
+        match Project::load(&root) {
+            Ok(p) => self.project = p,
+            Err(e) => {
+                self.fail(e.message);
+                return Ok(());
+            }
+        }
+        self.api = Api::load();
+        if self.disk_stamp() != self.stamp {
+            self.clip = None;
+            self.reload();
+            if self.status_err {
+                return Ok(());
+            }
+        }
+        match result {
+            Ok(s) if s.success() => self.say(format!("Finished: {shown}")),
+            _ => self.fail(format!("Failed: {shown}")),
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------ input
@@ -1227,6 +1303,7 @@ impl App {
             Mode::Filter(back) => self.key_filter(back, k),
             Mode::Palette(q, sel) => return self.key_palette(q, sel, k),
             Mode::Help => {}
+            Mode::Bar(menu, sel) => return self.key_bar(menu, sel, k),
         }
         false
     }
@@ -1249,10 +1326,11 @@ impl App {
         match k.code {
             KeyCode::Char('?') | KeyCode::F(1) => self.mode = Mode::Help,
             KeyCode::Char(':') => self.mode = Mode::Palette(String::new(), 0),
+            KeyCode::Char('m') | KeyCode::F(10) => self.mode = Mode::Bar(0, 0),
             KeyCode::F(5) => return self.run_command(view::Cmd::Reload),
             _ => {}
         }
-        if matches!(k.code, KeyCode::Char('?' | ':') | KeyCode::F(1) | KeyCode::F(5)) {
+        if matches!(k.code, KeyCode::Char('?' | ':' | 'm') | KeyCode::F(1) | KeyCode::F(5) | KeyCode::F(10)) {
             return false;
         }
         match self.focus {
@@ -1443,6 +1521,17 @@ impl App {
                 }
                 false
             }
+            ConfirmKind::Run(args) => {
+                if k.code == KeyCode::Char('y') {
+                    self.save();
+                    if !self.dirty {
+                        self.pending = Some(args);
+                    }
+                } else if !no {
+                    self.mode = Mode::Confirm(msg, ConfirmKind::Run(args));
+                }
+                false
+            }
             ConfirmKind::Quit => {
                 if yes {
                     self.save_checked();
@@ -1528,6 +1617,38 @@ impl App {
 
 }
 
+/// Split a typed command line at spaces; quotes keep spaces together.
+fn split_args(line: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut quote = None;
+    let mut started = false;
+    for c in line.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => cur.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                started = true;
+            }
+            None if c.is_whitespace() => {
+                if started {
+                    args.push(std::mem::take(&mut cur));
+                    started = false;
+                }
+            }
+            None => {
+                cur.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        args.push(cur);
+    }
+    args
+}
+
 impl PRow {
     fn clone_row(&self) -> PRow {
         PRow { key: self.key.clone(), val: self.val.clone(), kind: self.kind.clone(), default: self.default }
@@ -1577,18 +1698,21 @@ fn event_loop(app: &mut App) -> io::Result<()> {
                 if app.on_key(k) {
                     return Ok(());
                 }
-                if let Some(id) = app.external.take() {
-                    app.run_external(&id)?;
-                }
             }
             Event::Mouse(m) => {
                 app.on_mouse(m, w as usize, h as usize);
-                if let Some(id) = app.external.take() {
-                    app.run_external(&id)?;
+                if app.quit {
+                    return Ok(());
                 }
             }
             Event::Paste(s) => app.on_paste(s),
             _ => {}
+        }
+        if let Some(id) = app.external.take() {
+            app.run_external(&id)?;
+        }
+        if let Some(args) = app.pending.take() {
+            app.run_tool(&args)?;
         }
     }
 }
