@@ -38,15 +38,16 @@ fn clen(line: &str) -> usize {
     line.chars().count()
 }
 
-fn tok_style(t: Tok) -> Style {
+pub fn tok_style(t: Tok) -> Style {
+    let fg = |n| st(Color::AnsiValue(n), Color::Reset);
     match t {
         Tok::Plain => tui::NORMAL,
-        Tok::Keyword => st(Color::Magenta, Color::Reset),
-        Tok::Builtin => st(Color::Cyan, Color::Reset),
-        Tok::Str => st(Color::Green, Color::Reset),
-        Tok::Number => st(Color::Yellow, Color::Reset),
-        Tok::Comment => st(Color::DarkGrey, Color::Reset),
-        Tok::Op => st(Color::DarkYellow, Color::Reset),
+        Tok::Keyword => fg(176),
+        Tok::Builtin => fg(80),
+        Tok::Str => fg(114),
+        Tok::Number => fg(215),
+        Tok::Comment => fg(243),
+        Tok::Op => fg(110),
     }
 }
 
@@ -429,8 +430,11 @@ impl Editor {
         }
 
         scr.fill(0, 0, w, 1, tui::BAR);
-        let title = format!(" Script editor: {}{}", self.title, if self.modified { " [modified]" } else { "" });
-        scr.text(0, 0, &title, tui::bold(tui::BAR), w);
+        let x = scr.text(0, 0, " ƒ Script ", tui::bold(tui::BOX_SEL), w);
+        let x = x + 1 + scr.text(x + 1, 0, &self.title, tui::bold(tui::BAR), w.saturating_sub(x + 1));
+        if self.modified {
+            scr.text(x, 0, " ● modified", st(Color::AnsiValue(221), tui::BAR.bg), w.saturating_sub(x));
+        }
 
         let mut carry = Carry::None;
         let end = (self.top + self.view_h).min(self.lines.len());
@@ -442,7 +446,9 @@ impl Editor {
                 continue;
             }
             let y = 1 + ly - self.top;
-            let num_style = if ly == self.cy { st(Color::Yellow, Color::Reset) } else { tui::DIM };
+            let line_bg = if ly == self.cy { Color::AnsiValue(236) } else { Color::Reset };
+            scr.fill(0, y, w, 1, st(Color::Reset, line_bg));
+            let num_style = st(Color::AnsiValue(if ly == self.cy { 221 } else { 240 }), line_bg);
             let has_diag = self.diags.iter().any(|d| d.line == ly);
             let num = format!("{:>w$} ", ly + 1, w = self.gutter - 1);
             scr.text(0, y, &num, num_style, self.gutter);
@@ -451,7 +457,7 @@ impl Editor {
             }
             let mut col = 0usize;
             for (i, ch) in chars.iter().enumerate() {
-                let s = tok_style(toks[i]);
+                let s = Style { bg: line_bg, ..tok_style(toks[i]) };
                 let width = if *ch == '\t' { 4 - col % 4 } else { 1 };
                 for k in 0..width {
                     let dc = col + k;

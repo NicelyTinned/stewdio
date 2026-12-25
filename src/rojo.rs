@@ -14,7 +14,7 @@ use crate::hjson::{self, Value};
 use crate::ignore::IgnoreSet;
 use crate::model::*;
 use crate::project::{self, Project};
-use crate::{api, assets, commands, fsproj, ui, util};
+use crate::{api, ingredients, commands, fsproj, ui, util};
 
 #[derive(Args)]
 pub struct RojoArgs {
@@ -29,7 +29,7 @@ pub enum RojoCmd {
         /// Output directory (default: <project>-rojo next to the project)
         #[arg(long)]
         output: Option<PathBuf>,
-        /// Replace file:// asset references with rbxassetid:// ids from Assets.toml
+        /// Replace file:// asset references with rbxassetid:// ids from Ingredients.toml
         #[arg(long)]
         resolve_assets: bool,
         /// Allow replacing an existing output directory
@@ -303,10 +303,10 @@ fn export(output: Option<PathBuf>, resolve: bool, overwrite: bool) -> CliResult<
     }
     let mut roots = loaded.roots;
     if resolve {
-        let known = assets::known_files(&project.root);
-        let reg = assets::Registry::load(&project.root);
+        let known = ingredients::known_files(&project.root);
+        let reg = ingredients::Registry::load(&project.root);
         let ids: HashMap<String, u64> = reg.entries.iter().map(|(k, e)| (k.clone(), e.id)).collect();
-        assets::rewrite(&mut roots, &known, &ids);
+        ingredients::rewrite(&mut roots, &known, &ids);
     }
     let name = project.file.project.name.clone();
     let out = output.unwrap_or_else(|| {
@@ -360,10 +360,21 @@ fn export(output: Option<PathBuf>, resolve: bool, overwrite: bool) -> CliResult<
         println!("... and {} more", ex.warnings.len() - 10);
     }
     println!("\nNext steps:\n  cd {}\n  rojo build -o game.rbxl", out.display());
-    if !resolve && assets::collect(&roots, &assets::known_files(&project.root)).refs.len() > 0 {
+    if !resolve && ingredients::collect(&roots, &ingredients::known_files(&project.root)).refs.len() > 0 {
         ui::hint("file:// asset references were left as they are; use --resolve-assets to replace them with uploaded asset ids");
     }
     Ok(())
+}
+
+/// Write `inst` as a Rojo package: `default.project.json` plus `src/`. Returns what was lost.
+pub fn write_package(inst: &Instance, name: &str, dir: &Path) -> CliResult<Vec<String>> {
+    let src = dir.join("src");
+    fs::create_dir_all(&src)?;
+    let mut ex = Exporter { warnings: Vec::new() };
+    let created = ex.node(&src, inst, &mut HashSet::new(), "")?;
+    let tree = obj(vec![("$path", Value::Str(format!("src/{created}")))]);
+    write_json(&dir.join("default.project.json"), &obj(vec![("name", jstr(name)), ("tree", tree)]))?;
+    Ok(ex.warnings)
 }
 
 // ---------------------------------------------------------------------- import
@@ -600,6 +611,24 @@ struct Importer {
     /// Paths outside the project directory that `$path` or nested projects point at.
     watch: Vec<PathBuf>,
     depth: usize,
+    /// Set for downloaded packages: nothing outside this folder may be read.
+    confine: Option<PathBuf>,
+    /// Project files currently being read, so `$path: "."` does not include itself.
+    loading: Vec<PathBuf>,
+}
+
+impl Importer {
+    fn allowed(&mut self, path: &Path) -> bool {
+        let ok = match &self.confine {
+            Some(root) => path.canonicalize().is_ok_and(|p| p.starts_with(root)),
+            None => true,
+        };
+        if !ok {
+            self.broken = true;
+            self.warnings.push(format!("{}: is missing or outside the package", path.display()));
+        }
+        ok
+    }
 }
 
 /// A Rojo project read into Stewdio's instance model.
@@ -783,6 +812,10 @@ impl Importer {
         Some(inst)
     }
 
+    fn is_loading(&self, path: &Path) -> bool {
+        path.canonicalize().is_ok_and(|p| self.loading.contains(&p))
+    }
+
     fn ignored(&self, path: &Path, is_dir: bool) -> bool {
         let rel = path.strip_prefix(&self.base).unwrap_or(path).to_string_lossy().replace('\\', "/");
         self.ignore.iter().any(|s| s.is_ignored(&rel, is_dir))
@@ -806,8 +839,10 @@ impl Importer {
         let old = std::mem::replace(&mut self.base, base.clone());
         self.watch.push(base);
         self.depth += 1;
+        self.loading.extend(file.canonicalize().ok());
         let inst = self.node(&name, tree, false, ctx);
         self.depth -= 1;
+        self.loading.pop();
         self.base = old;
         inst
     }
@@ -833,7 +868,7 @@ impl Importer {
 
     fn dir_instance(&mut self, name: &str, dir: &Path, ctx: &str) -> Option<Instance> {
         let project = dir.join("default.project.json");
-        if project.is_file() {
+        if project.is_file() && !self.is_loading(&project) {
             return self.nested(&project, name, ctx);
         }
         let mut inst = self.inst("Folder", name);
@@ -863,7 +898,7 @@ impl Importer {
             self.apply_meta(&mut inst, &init_meta, ctx);
         }
         for (fname, p) in entries {
-            if fname.starts_with('.') || self.ignored(&p, p.is_dir()) {
+            if fname.starts_with('.') || self.ignored(&p, p.is_dir()) || (fname.ends_with(".project.json") && self.is_loading(&p)) {
                 continue;
             }
             let child_ctx = format!("{ctx}/{fname}");
@@ -943,6 +978,9 @@ impl Importer {
         let mut inst = match v.get("$path").and_then(|p| p.as_str()) {
             Some(p) => {
                 let full = self.base.join(p);
+                if !self.allowed(&full) {
+                    return None;
+                }
                 if !full.starts_with(&self.base) || p.contains("..") {
                     self.watch.push(full.clone());
                 }
@@ -989,6 +1027,11 @@ pub fn project_file(input: &Path) -> PathBuf {
 }
 
 pub fn load(input: &Path, name: Option<String>) -> CliResult<RojoTree> {
+    load_confined(input, name, None)
+}
+
+/// Like `load`, but refuses `$path`s that leave `confine`.
+pub fn load_confined(input: &Path, name: Option<String>, confine: Option<&Path>) -> CliResult<RojoTree> {
     let file = project_file(input);
     if !file.is_file() {
         return Err(CliError::new(ARGS, format!("Rojo project file '{}' not found", file.display())));
@@ -1021,6 +1064,8 @@ pub fn load(input: &Path, name: Option<String>) -> CliResult<RojoTree> {
         ignore: vec![IgnoreSet::parse(&globs)],
         watch: Vec::new(),
         depth: 0,
+        loading: file.canonicalize().into_iter().collect(),
+        confine: confine.map(Path::canonicalize).transpose()?,
     };
     let mut roots: Vec<Instance> = Vec::new();
     if is_place {
@@ -1063,8 +1108,8 @@ fn import(input: PathBuf, output: Option<PathBuf>, name: Option<String>, overwri
     let kind = if is_place { "place" } else { "model" };
     fs::write(out.join("Project.toml"), project::render_project_toml(&name, kind, "baseplate"))?;
     fs::write(out.join(".stewdioignore"), project::DEFAULT_IGNORE)?;
-    fs::create_dir_all(out.join(assets::DIR))?;
-    fs::write(out.join(assets::DIR).join(".gitkeep"), "")?;
+    fs::create_dir_all(out.join(ingredients::DIR))?;
+    fs::write(out.join(ingredients::DIR).join(".gitkeep"), "")?;
     warnings.extend(write_warnings);
 
     let instances: usize = roots.iter().map(|r| r.count()).sum();
@@ -1117,5 +1162,15 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(t.roots[0].class, "ReplicatedStorage");
         assert!(!t.broken);
+    }
+
+    #[test]
+    fn a_project_may_point_at_its_own_folder() {
+        let dir = util::temp_dir("rojo-self").unwrap();
+        fs::write(dir.join("default.project.json"), r#"{"name":"t","tree":{"$path":"."}}"#).unwrap();
+        fs::write(dir.join("init.lua"), "return 1").unwrap();
+        let t = load(&dir, None).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((t.roots[0].class.as_str(), t.roots[0].children.len(), t.broken), ("ModuleScript", 0, false));
     }
 }

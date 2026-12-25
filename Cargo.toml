@@ -1,6 +1,6 @@
 [package]
 name = "stewdio"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 rust-version = "1.87"
 description = "CLI-based Roblox place file decompiler, project manager, and compiler"
@@ -13,6 +13,8 @@ toml_edit = "0.22"
 ruzstd = "0.8"
 crossterm = "0.27"
 clap_complete = "4"
+semver = "1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]
 opt-level = 3

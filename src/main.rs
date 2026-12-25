@@ -1,5 +1,4 @@
 mod api;
-mod assets;
 mod auth;
 mod commands;
 mod editor;
@@ -21,9 +20,12 @@ mod fsproj;
 mod hjson;
 mod http;
 mod ignore;
+mod ingredients;
+mod stewally;
 mod lz4;
 mod model;
 mod project;
+mod publish;
 mod rbxl;
 mod remote;
 mod rojo;
@@ -95,8 +97,11 @@ enum Command {
     Find(inspect::FindArgs),
     /// Compile the project and open it with the default program (Roblox Studio)
     Open,
-    /// Manage the assets/ folder: upload files and track their Roblox asset ids
-    Assets(assets::AssetsArgs),
+    /// Import, upload and list the files in ingredients/ (images, audio, models, video)
+    #[command(alias = "assets")]
+    Ingredients(ingredients::IngredientsArgs),
+    /// Package manager, compatible with wally.toml and the Wally registry
+    Stewally(stewally::StewallyArgs),
     /// Convert between Stewdio projects and Rojo projects
     Rojo(rojo::RojoArgs),
     /// Serve the project to the Rojo Studio plugin with live sync
@@ -148,7 +153,8 @@ fn run(cli: Cli) -> CliResult<()> {
         Command::Tree(a) => inspect::tree(a),
         Command::Find(a) => inspect::find(a),
         Command::Open => commands::open_built(),
-        Command::Assets(a) => assets::run(a),
+        Command::Ingredients(a) => ingredients::run(a),
+        Command::Stewally(a) => stewally::run(a),
         Command::Rojo(a) => rojo::run(a),
         Command::Serve(a) => serve::run(a),
         Command::Edit(a) => serve::edit(a),

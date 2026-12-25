@@ -24,8 +24,12 @@ const KEYS: &[(&str, &str)] = &[
     ("decompiler.extract_scripts", "bool"),
     ("decompiler.extract_assets", "bool"),
     ("templates.name", "baseplate|empty"),
-    ("assets.creator_user_id", "int"),
-    ("assets.creator_group_id", "int"),
+    ("ingredients.creator_user_id", "int"),
+    ("ingredients.creator_group_id", "int"),
+    ("stewally.shared", "path"),
+    ("stewally.server", "path"),
+    ("stewally.dev", "path"),
+    ("stewally.package", "path"),
 ];
 
 #[derive(Args)]
@@ -140,6 +144,7 @@ fn list(project: &Project) -> CliResult<()> {
 
 pub fn run(a: SettingsArgs) -> CliResult<()> {
     let project = Project::current()?;
+    crate::ingredients::migrate(&project.root)?;
     match a.cmd {
         Some(SettingsCmd::List) => list(&project)?,
         Some(SettingsCmd::Get { key }) => {

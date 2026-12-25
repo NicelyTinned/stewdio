@@ -150,7 +150,7 @@ pub fn load(root: &Path, model: bool) -> Loaded {
     let mut l = Loader { ignore: IgnoreSet::load(root), diags: Vec::new(), ignored: 0 };
     let mut roots = Vec::new();
     for (name, p, is_dir) in l.entries(root) {
-        if name.starts_with('.') || name == "Project.toml" || (is_dir && name == "assets") {
+        if name.starts_with('.') || name == "Project.toml" || (is_dir && (name == "assets" || name == "ingredients")) {
             continue;
         }
         if l.ignore.is_ignored(&name, is_dir) {
@@ -465,7 +465,7 @@ pub fn save_project(root: &Path, model: bool, roots: &[Instance]) -> io::Result<
     for e in fs::read_dir(root)?.flatten() {
         let p = e.path();
         let name = e.file_name().to_string_lossy().to_string();
-        if !p.is_dir() || name.starts_with('.') || name == "assets" || ignore.is_ignored(&name, true) {
+        if !p.is_dir() || name.starts_with('.') || name == "assets" || name == "ingredients" || ignore.is_ignored(&name, true) {
             continue;
         }
         if model || p.join("Instance.data.hjson").is_file() {

@@ -9,7 +9,7 @@ use crate::error::*;
 use crate::fsproj;
 use crate::model::*;
 use crate::project::Project;
-use crate::{api, assets, auth, remote, ui, upload};
+use crate::{api, ingredients, auth, remote, ui, upload};
 
 #[derive(Args)]
 pub struct DiffArgs {
@@ -148,8 +148,8 @@ fn live_and_local(version: Option<u64>, profile: Option<&str>) -> CliResult<(Vec
     let mut live = as_pulled(&remote::download_place(place, version, &key)?)?;
 
     // file:// references become asset ids on upload, so compare them that way
-    let ids = assets::Registry::load(&project.root).entries.iter().map(|(k, e)| (k.clone(), e.id)).collect();
-    assets::rewrite(&mut local, &assets::known_files(&project.root), &ids);
+    let ids = ingredients::Registry::load(&project.root).entries.iter().map(|(k, e)| (k.clone(), e.id)).collect();
+    ingredients::rewrite(&mut local, &ingredients::known_files(&project.root), &ids);
     let database = api::Api::load();
     api::process(database.as_ref(), &mut live, api::Mode::Normalize);
     api::process(database.as_ref(), &mut local, api::Mode::Normalize);

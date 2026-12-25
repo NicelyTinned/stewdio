@@ -15,6 +15,9 @@ use crate::project::Project;
 use crate::tui::{self, st, Screen, Style, Term};
 use crate::{fsproj, ui, util};
 
+#[path = "explorer_view.rs"]
+mod view;
+
 #[derive(Args)]
 pub struct ExplorerArgs {
     /// Script editor for this run: builtin, system, or a command such as 'nvim $file'
@@ -164,7 +167,7 @@ enum Focus {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Action {
+pub enum Action {
     Edit,
     Rename,
     Cut,
@@ -203,7 +206,6 @@ enum Purpose {
     Insert(Option<String>),
     Add(String),
     Tags(String),
-    Search,
 }
 
 struct Input {
@@ -216,6 +218,8 @@ struct Input {
 enum ConfirmKind {
     Delete(String),
     Quit,
+    Overwrite,
+    Reload,
 }
 
 enum Mode {
@@ -224,6 +228,10 @@ enum Mode {
     Input(Input),
     Confirm(String, ConfirmKind),
     Editor(Box<Editor>, String),
+    /// Live filter; remembers what was selected before.
+    Filter(String),
+    Palette(String, usize),
+    Help,
 }
 
 #[derive(Clone)]
@@ -496,30 +504,11 @@ struct App {
     stale: Option<String>,
     search: String,
     next_id: usize,
-}
-
-fn layout(h: usize) -> (usize, usize) {
-    let usable = h.saturating_sub(3);
-    let ex = usable / 2;
-    (ex, usable - ex)
-}
-
-fn class_style(class: &str) -> Style {
-    if is_script_class(class) {
-        st(Color::Green, Color::Reset)
-    } else if SERVICES.contains(&class) {
-        st(Color::Cyan, Color::Reset)
-    } else if class == "Folder" || class == "Model" {
-        st(Color::Yellow, Color::Reset)
-    } else {
-        tui::NORMAL
-    }
-}
-
-fn menu_geom(w: usize, h: usize, items: &[(Action, &'static str)]) -> (usize, usize, usize, usize) {
-    let bw = 26usize.min(w);
-    let bh = (items.len() + 2).min(h);
-    ((w - bw) / 2, (h.saturating_sub(bh)) / 2, bw, bh)
+    redo: Vec<Vec<Instance>>,
+    filter: Option<String>,
+    last_click: Option<(usize, std::time::Instant)>,
+    /// State of the files when they were last read or written, to notice outside edits.
+    stamp: u64,
 }
 
 impl App {
@@ -552,7 +541,12 @@ impl App {
             stale,
             search: String::new(),
             next_id,
+            redo: Vec::new(),
+            filter: None,
+            last_click: None,
+            stamp: 0,
         };
+        a.stamp = a.disk_stamp();
         a.rebuild();
         a
     }
@@ -579,7 +573,12 @@ impl App {
 
     fn rebuild(&mut self) {
         let mut rows = Vec::new();
-        Self::walk(&self.roots, &mut Vec::new(), 0, &self.open, &mut rows);
+        match self.filter.as_deref().filter(|q| !q.is_empty()) {
+            Some(q) => {
+                view::filtered_rows(&self.roots, q, &mut Vec::new(), 0, &mut rows);
+            }
+            None => Self::walk(&self.roots, &mut Vec::new(), 0, &self.open, &mut rows),
+        }
         self.rows = rows;
         if self.rows.is_empty() {
             self.sel = 0;
@@ -618,6 +617,7 @@ impl App {
         if self.undo.len() > 40 {
             self.undo.remove(0);
         }
+        self.redo.clear();
         self.dirty = true;
     }
 
@@ -969,6 +969,7 @@ impl App {
         match result {
             Ok(backup) => {
                 self.dirty = false;
+                self.stamp = self.disk_stamp();
                 match backup {
                     Some(b) => self.say(format!("Saved. Previous version backed up in {}", b.display())),
                     None => self.say("Saved"),
@@ -981,13 +982,102 @@ impl App {
     fn undo(&mut self) {
         match self.undo.pop() {
             Some(prev) => {
-                self.roots = prev;
+                self.redo.push(std::mem::replace(&mut self.roots, prev));
                 self.dirty = true;
                 self.rebuild();
                 self.say("Undone");
             }
             None => self.fail("Nothing to undo"),
         }
+    }
+
+    fn redo(&mut self) {
+        match self.redo.pop() {
+            Some(next) => {
+                self.undo.push(std::mem::replace(&mut self.roots, next));
+                self.dirty = true;
+                self.rebuild();
+                self.say("Redone");
+            }
+            None => self.fail("Nothing to redo"),
+        }
+    }
+
+    /// Changes when the instance folders are edited by something else.
+    fn disk_stamp(&self) -> u64 {
+        let mut dirs: Vec<_> = std::fs::read_dir(&self.project.root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                e.path().is_dir() && !name.starts_with('.') && !["build", "ingredients", "assets"].contains(&name.as_str())
+            })
+            .map(|e| e.path())
+            .collect();
+        dirs.sort();
+        crate::serve::fingerprint(&dirs)
+    }
+
+    /// Saving rewrites every instance file, so ask before replacing outside edits.
+    fn save_checked(&mut self) {
+        if self.disk_stamp() != self.stamp {
+            self.mode = Mode::Confirm(
+                "Files changed on disk since they were loaded. Overwrite them with what is in the explorer?".into(),
+                ConfirmKind::Overwrite,
+            );
+        } else {
+            self.save();
+        }
+    }
+
+    fn reload(&mut self) {
+        let loaded = fsproj::load(&self.project.root, self.project.is_model());
+        if let Some(d) = loaded.diags.iter().find(|d| d.is_error) {
+            self.fail(format!("Not reloaded: {}", d.msg));
+            return;
+        }
+        let keep = self.selected_id();
+        self.next_id = max_numeric_id(&loaded.roots);
+        self.roots = loaded.roots;
+        self.undo.clear();
+        self.redo.clear();
+        self.dirty = false;
+        self.stamp = self.disk_stamp();
+        self.rebuild();
+        if let Some(id) = keep {
+            self.select_id(&id);
+        }
+        self.say("Reloaded from disk");
+    }
+
+    fn view_file(&self) -> std::path::PathBuf {
+        self.project.root.join(".stewdio").join("explorer-view")
+    }
+
+    /// First line: the selected instance; the rest: expanded ones.
+    fn remember_view(&self) {
+        let mut text = self.selected_id().unwrap_or_default() + "\n";
+        let mut open: Vec<&String> = self.open.iter().collect();
+        open.sort();
+        for id in open {
+            text.push_str(id);
+            text.push('\n');
+        }
+        let file = self.view_file();
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(file, text);
+    }
+
+    fn restore_view(&mut self) {
+        let Ok(text) = std::fs::read_to_string(self.view_file()) else { return };
+        let mut lines = text.lines();
+        let selected = lines.next().unwrap_or("").to_string();
+        self.open = lines.map(str::to_string).collect();
+        self.rebuild();
+        self.reveal(&selected);
     }
 
     fn search_next(&mut self) {
@@ -1121,10 +1211,6 @@ impl App {
             }
             Purpose::Insert(parent) => self.insert(parent, &text),
             Purpose::Add(id) => self.add_below(id, &text),
-            Purpose::Search => {
-                self.search = text;
-                self.search_next();
-            }
         }
     }
 
@@ -1138,6 +1224,9 @@ impl App {
             Mode::Input(i) => self.key_input(i, k),
             Mode::Confirm(msg, kind) => return self.key_confirm(msg, kind, k),
             Mode::Editor(ed, id) => self.key_editor(ed, id, k),
+            Mode::Filter(back) => self.key_filter(back, k),
+            Mode::Palette(q, sel) => return self.key_palette(q, sel, k),
+            Mode::Help => {}
         }
         false
     }
@@ -1148,11 +1237,22 @@ impl App {
             match k.code {
                 KeyCode::Char('p') => self.paste(),
                 KeyCode::Char('d') => self.duplicate(),
-                KeyCode::Char('s') => self.save(),
+                KeyCode::Char('s') => self.save_checked(),
+                KeyCode::Char('y') => self.redo(),
+                KeyCode::Char('k') => self.mode = Mode::Palette(String::new(), 0),
                 KeyCode::Char('z') => self.undo(),
                 KeyCode::Char('c') | KeyCode::Char('q') => return self.try_quit(),
                 _ => {}
             }
+            return false;
+        }
+        match k.code {
+            KeyCode::Char('?') | KeyCode::F(1) => self.mode = Mode::Help,
+            KeyCode::Char(':') => self.mode = Mode::Palette(String::new(), 0),
+            KeyCode::F(5) => return self.run_command(view::Cmd::Reload),
+            _ => {}
+        }
+        if matches!(k.code, KeyCode::Char('?' | ':') | KeyCode::F(1) | KeyCode::F(5)) {
             return false;
         }
         match self.focus {
@@ -1176,8 +1276,8 @@ impl App {
     fn key_explorer(&mut self, k: KeyEvent) -> bool {
         let n = self.rows.len();
         match k.code {
-            KeyCode::Up => self.sel = self.sel.saturating_sub(1),
-            KeyCode::Down => {
+            KeyCode::Up | KeyCode::Char('k') => self.sel = self.sel.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
                 if self.sel + 1 < n {
                     self.sel += 1;
                 }
@@ -1186,7 +1286,7 @@ impl App {
             KeyCode::PageDown => self.sel = (self.sel + 10).min(n.saturating_sub(1)),
             KeyCode::Home => self.sel = 0,
             KeyCode::End => self.sel = n.saturating_sub(1),
-            KeyCode::Right => {
+            KeyCode::Right | KeyCode::Char('l') => {
                 if let Some(r) = self.rows.get(self.sel) {
                     if r.has_children {
                         if !r.open {
@@ -1199,7 +1299,7 @@ impl App {
                     }
                 }
             }
-            KeyCode::Left => {
+            KeyCode::Left | KeyCode::Char('h') => {
                 if let Some(r) = self.rows.get(self.sel) {
                     if r.has_children && r.open {
                         let id = r.id.clone();
@@ -1213,7 +1313,8 @@ impl App {
                     }
                 }
             }
-            KeyCode::Enter | KeyCode::Char(' ') => self.open_menu(),
+            KeyCode::Enter => self.activate_row(),
+            KeyCode::Char(' ') => self.open_menu(),
             KeyCode::Tab => self.focus = Focus::Props,
             KeyCode::Delete | KeyCode::Char('d') => self.do_action(Action::Delete),
             KeyCode::F(2) | KeyCode::Char('r') => self.do_action(Action::Rename),
@@ -1222,7 +1323,7 @@ impl App {
             KeyCode::Char('e') => self.do_action(Action::Edit),
             KeyCode::Char('a') => self.do_action(Action::Add),
             KeyCode::Char('i') | KeyCode::Insert => self.do_action(Action::Insert),
-            KeyCode::Char('/') => self.prompt("Find instance by name", &self.search.clone(), Purpose::Search),
+            KeyCode::Char('/') => self.start_filter(),
             KeyCode::Char('n') => self.search_next(),
             KeyCode::Char('*') => {
                 // expand everything
@@ -1247,8 +1348,8 @@ impl App {
 
     fn key_props(&mut self, k: KeyEvent) {
         match k.code {
-            KeyCode::Up => self.move_psel(-1),
-            KeyCode::Down => self.move_psel(1),
+            KeyCode::Up | KeyCode::Char('k') => self.move_psel(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_psel(1),
             KeyCode::PageUp => {
                 for _ in 0..8 {
                     self.move_psel(-1);
@@ -1321,6 +1422,19 @@ impl App {
         let yes = matches!(k.code, KeyCode::Char('y') | KeyCode::Enter);
         let no = matches!(k.code, KeyCode::Char('n') | KeyCode::Esc);
         match kind {
+            ConfirmKind::Overwrite | ConfirmKind::Reload => {
+                let overwrite = matches!(kind, ConfirmKind::Overwrite);
+                if k.code == KeyCode::Char('y') {
+                    if overwrite {
+                        self.save();
+                    } else {
+                        self.reload();
+                    }
+                } else if !no {
+                    self.mode = Mode::Confirm(msg, kind);
+                }
+                false
+            }
             ConfirmKind::Delete(id) => {
                 if yes {
                     self.delete(&id);
@@ -1331,7 +1445,7 @@ impl App {
             }
             ConfirmKind::Quit => {
                 if yes {
-                    self.save();
+                    self.save_checked();
                     return !self.dirty;
                 }
                 if k.code == KeyCode::Char('n') {
@@ -1398,6 +1512,10 @@ impl App {
     fn on_paste(&mut self, s: String) {
         match &mut self.mode {
             Mode::Editor(ed, _) => ed.on_paste(&s),
+            Mode::Filter(_) => {
+                let q = self.filter.clone().unwrap_or_default() + s.trim();
+                self.set_filter(q);
+            }
             Mode::Input(i) => {
                 for c in s.chars().filter(|c| *c != '\n' && *c != '\r') {
                     i.buf.insert(i.cur, c);
@@ -1408,243 +1526,6 @@ impl App {
         }
     }
 
-    fn on_mouse(&mut self, m: MouseEvent, w: usize, h: usize) {
-        if let Mode::Editor(ed, _) = &mut self.mode {
-            ed.on_mouse(m);
-            return;
-        }
-        let (x, y) = (m.column as usize, m.row as usize);
-        let (ex_h, pr_h) = layout(h);
-        if let Mode::Menu(menu) = &self.mode {
-            if let MouseEventKind::Down(MouseButton::Left) = m.kind {
-                let (bx, by, bw, bh) = menu_geom(w, h, &menu.items);
-                if x > bx && x < bx + bw - 1 && y > by && y < by + bh - 1 {
-                    let idx = y - by - 1;
-                    if idx < menu.items.len() {
-                        let a = menu.items[idx].0;
-                        self.mode = Mode::Normal;
-                        self.do_action(a);
-                        return;
-                    }
-                }
-                self.mode = Mode::Normal;
-            }
-            return;
-        }
-        if !matches!(self.mode, Mode::Normal) {
-            return;
-        }
-        match m.kind {
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                let d: isize = if matches!(m.kind, MouseEventKind::ScrollUp) { -3 } else { 3 };
-                if y <= ex_h {
-                    let n = self.rows.len() as isize;
-                    self.sel = (self.sel as isize + d).clamp(0, (n - 1).max(0)) as usize;
-                } else {
-                    let count = self.selected().map(|i| prop_rows(i, self.api.as_ref()).len()).unwrap_or(0) as isize;
-                    self.psel = (self.psel as isize + d).clamp(0, (count - 1).max(0)) as usize;
-                }
-            }
-            MouseEventKind::Down(MouseButton::Left) => {
-                if y >= 1 && y <= ex_h {
-                    let idx = self.scroll + y - 1;
-                    if idx < self.rows.len() {
-                        let was_sel = self.sel == idx && self.focus == Focus::Explorer;
-                        self.focus = Focus::Explorer;
-                        self.sel = idx;
-                        let r = &self.rows[idx];
-                        let arrow_x = r.depth * 2 + 1;
-                        if r.has_children && x >= arrow_x.saturating_sub(1) && x <= arrow_x + 1 {
-                            let id = r.id.clone();
-                            if !self.open.remove(&id) {
-                                self.open.insert(id);
-                            }
-                            self.rebuild();
-                        } else if was_sel {
-                            self.open_menu();
-                        }
-                        self.psel = 0;
-                    }
-                } else if y >= ex_h + 2 && y < ex_h + 2 + pr_h {
-                    let idx = self.pscroll + (y - (ex_h + 2));
-                    let rows = self.selected().map(|i| prop_rows(i, self.api.as_ref())).unwrap_or_default();
-                    if idx < rows.len() && !matches!(rows[idx].kind, PKind::Header) {
-                        let was = self.psel == idx && self.focus == Focus::Props;
-                        self.focus = Focus::Props;
-                        self.psel = idx;
-                        if was {
-                            self.activate_prop();
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // ------------------------------------------------------------ drawing
-
-    fn ensure_visible(&mut self, h: usize) {
-        let (ex_h, pr_h) = layout(h);
-        if ex_h > 0 {
-            if self.sel < self.scroll {
-                self.scroll = self.sel;
-            }
-            if self.sel >= self.scroll + ex_h {
-                self.scroll = self.sel + 1 - ex_h;
-            }
-        }
-        if pr_h > 0 {
-            if self.psel < self.pscroll {
-                self.pscroll = self.psel;
-            }
-            if self.psel >= self.pscroll + pr_h {
-                self.pscroll = self.psel + 1 - pr_h;
-            }
-        }
-    }
-
-    fn draw(&mut self, scr: &mut Screen) {
-        if let Mode::Editor(ed, _) = &mut self.mode {
-            ed.draw(scr);
-            return;
-        }
-        let (w, h) = (scr.w, scr.h);
-        if w < 40 || h < 12 {
-            scr.text(0, 0, "Terminal too small (need 40x12)", tui::NORMAL, w);
-            return;
-        }
-        self.ensure_visible(h);
-        let (ex_h, pr_h) = layout(h);
-
-        // title bar
-        scr.fill(0, 0, w, 1, tui::BAR);
-        let title = format!(
-            " Stewdio Explorer - {}{}",
-            self.project.file.project.name,
-            if self.dirty { "  [unsaved]" } else { "" }
-        );
-        scr.text(0, 0, &title, tui::bold(tui::BAR), w);
-
-        // explorer
-        for line in 0..ex_h {
-            let idx = self.scroll + line;
-            let y = 1 + line;
-            let r = match self.rows.get(idx) {
-                Some(r) => r,
-                None => break,
-            };
-            let selected = idx == self.sel;
-            let base = if selected {
-                if self.focus == Focus::Explorer { tui::SEL } else { tui::SEL_DIM }
-            } else {
-                tui::NORMAL
-            };
-            if selected {
-                scr.fill(0, y, w, 1, base);
-            }
-            let x0 = r.depth * 2;
-            let arrow = if r.has_children { if r.open { '▾' } else { '▸' } } else { ' ' };
-            scr.put(x0 + 1, y, arrow, if selected { base } else { st(Color::Yellow, Color::Reset) });
-            let name_style = if selected { base } else { class_style(&r.class) };
-            let used = scr.text(x0 + 3, y, &r.name, name_style, w.saturating_sub(x0 + 3));
-            let class_txt = format!("  {}", r.class);
-            let cs = if selected { base } else { tui::DIM };
-            scr.text(x0 + 3 + used, y, &class_txt, cs, w.saturating_sub(x0 + 3 + used));
-        }
-        if self.rows.is_empty() {
-            scr.text(2, 2, "This project has no instances. Press Enter to insert one.", tui::DIM, w);
-        }
-
-        // divider / properties tab
-        let dy = ex_h + 1;
-        scr.fill(0, dy, w, 1, if self.focus == Focus::Props { tui::BAR } else { st(Color::Black, Color::DarkGrey) });
-        let sel_name = self.selected().map(|i| format!("{} ({})", i.name, i.class)).unwrap_or_else(|| "nothing selected".into());
-        scr.text(
-            0,
-            dy,
-            &format!(" Properties - {sel_name}"),
-            tui::bold(if self.focus == Focus::Props { tui::BAR } else { st(Color::Black, Color::DarkGrey) }),
-            w,
-        );
-        if let Some(inst) = self.selected() {
-            let rows = prop_rows(inst, self.api.as_ref());
-            let key_w = rows.iter().map(|r| r.key.chars().count()).max().unwrap_or(8).clamp(8, 28);
-            for line in 0..pr_h {
-                let idx = self.pscroll + line;
-                let y = dy + 1 + line;
-                let r = match rows.get(idx) {
-                    Some(r) => r,
-                    None => break,
-                };
-                if matches!(r.kind, PKind::Header) {
-                    scr.text(1, y, &format!("▾ {}", r.key), tui::bold(st(Color::Yellow, Color::Reset)), w.saturating_sub(2));
-                    continue;
-                }
-                let selected = self.focus == Focus::Props && idx == self.psel;
-                let (ks, vs) = if selected {
-                    (tui::SEL, tui::SEL)
-                } else if r.default {
-                    (st(Color::Cyan, Color::Reset), tui::DIM)
-                } else {
-                    (st(Color::Cyan, Color::Reset), tui::NORMAL)
-                };
-                if selected {
-                    scr.fill(0, y, w, 1, tui::SEL);
-                }
-                scr.text(1, y, &r.key, ks, key_w);
-                scr.text(key_w + 3, y, &r.val, vs, w.saturating_sub(key_w + 4));
-            }
-        }
-
-        // status line
-        let sy = h - 1;
-        let sstyle = if self.status_err { tui::ERR } else { tui::BAR };
-        scr.fill(0, sy, w, 1, sstyle);
-        let text = if !self.status.is_empty() {
-            format!(" {}", self.status)
-        } else if let Some(s) = &self.stale {
-            format!(" ! {s}")
-        } else {
-            " Space/Enter menu  a add  i child  Tab props (Enter edit, r reset)  Ctrl+P paste  Ctrl+D dup  Ctrl+S save  Ctrl+Z undo  q quit".to_string()
-        };
-        scr.text(0, sy, &text, sstyle, w);
-
-        // overlays
-        match &self.mode {
-            Mode::Menu(m) => {
-                let (bx, by, bw, bh) = menu_geom(w, h, &m.items);
-                let (ix, iy, iw, _) = scr.boxed(bx, by, bw, bh, "Actions", tui::BOX);
-                for (i, (_, label)) in m.items.iter().enumerate() {
-                    let s = if i == m.sel { tui::BOX_SEL } else { tui::BOX };
-                    scr.fill(ix, iy + i, iw, 1, s);
-                    scr.text(ix + 1, iy + i, label, s, iw.saturating_sub(1));
-                }
-            }
-            Mode::Input(i) => {
-                let bw = (w - 4).min(64);
-                let bx = (w - bw) / 2;
-                let by = h / 2 - 2;
-                let (ix, iy, iw, _) = scr.boxed(bx, by, bw, 5, &i.title, tui::BOX);
-                scr.text(ix, iy + 2, "Enter = OK   Esc = cancel", st(Color::Grey, Color::DarkBlue), iw);
-                let shown_from = i.cur.saturating_sub(iw.saturating_sub(2));
-                let text: String = i.buf.iter().skip(shown_from).collect();
-                scr.text(ix + 1, iy, &text, tui::BOX, iw.saturating_sub(2));
-                let cx = ix + 1 + (i.cur - shown_from);
-                let under = i.buf.get(i.cur).copied().unwrap_or(' ');
-                scr.put(cx, iy, under, st(Color::Black, Color::White));
-            }
-            Mode::Confirm(msg, _) => {
-                let bw = (w - 4).min(70);
-                let bx = (w - bw) / 2;
-                let by = h / 2 - 2;
-                let (ix, iy, iw, _) = scr.boxed(bx, by, bw, 5, "Confirm", tui::ERR);
-                scr.text(ix + 1, iy, msg, tui::ERR, iw.saturating_sub(2));
-                scr.text(ix + 1, iy + 2, "y = yes   n / Esc = no", tui::ERR, iw.saturating_sub(2));
-            }
-            _ => {}
-        }
-    }
 }
 
 impl PRow {
@@ -1669,9 +1550,11 @@ pub fn run(a: ExplorerArgs) -> CliResult<()> {
     let database = Api::load();
     let mut app = App::new(project, loaded.roots, database);
     app.editor = editorcmd::configured(a.editor.as_deref());
+    app.restore_view();
     let term = Term::enter().map_err(|e| CliError::new(GENERAL, format!("cannot start the terminal UI: {e}")))?;
     let result = event_loop(&mut app);
     drop(term);
+    app.remember_view();
     result.map_err(|e| CliError::new(GENERAL, format!("terminal error: {e}")))?;
     Ok(())
 }
@@ -1688,6 +1571,7 @@ fn event_loop(app: &mut App) -> io::Result<()> {
                 if k.kind == KeyEventKind::Release {
                     continue;
                 }
+                app.stale = None; // shown until the first key press
                 app.status.clear();
                 app.status_err = false;
                 if app.on_key(k) {

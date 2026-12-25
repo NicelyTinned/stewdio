@@ -24,14 +24,17 @@ pub fn bold(mut s: Style) -> Style {
     s
 }
 
+const fn ansi(fg: u8, bg: u8) -> Style {
+    st(Color::AnsiValue(fg), Color::AnsiValue(bg))
+}
+
 pub const NORMAL: Style = st(Color::Reset, Color::Reset);
-pub const DIM: Style = st(Color::DarkGrey, Color::Reset);
-pub const BAR: Style = st(Color::Black, Color::Cyan);
-pub const SEL: Style = st(Color::White, Color::Blue);
-pub const SEL_DIM: Style = st(Color::White, Color::DarkGrey);
-pub const BOX: Style = st(Color::White, Color::DarkBlue);
-pub const BOX_SEL: Style = st(Color::Black, Color::Cyan);
-pub const ERR: Style = st(Color::White, Color::DarkRed);
+pub const DIM: Style = st(Color::AnsiValue(244), Color::Reset);
+pub const BAR: Style = ansi(252, 236);
+pub const SEL: Style = ansi(255, 24);
+pub const BOX: Style = ansi(252, 235);
+pub const BOX_SEL: Style = ansi(16, 75);
+pub const ERR: Style = ansi(255, 88);
 
 pub struct Screen {
     pub w: usize,
@@ -46,7 +49,8 @@ impl Screen {
 
     pub fn put(&mut self, x: usize, y: usize, ch: char, s: Style) {
         if x < self.w && y < self.h {
-            self.cells[y * self.w + x] = (ch, s);
+            // names and values come from files: never let them send escape sequences
+            self.cells[y * self.w + x] = (if ch.is_control() { ' ' } else { ch }, s);
         }
     }
 
@@ -82,10 +86,10 @@ impl Screen {
             self.put(x, y + j, '│', s);
             self.put(x + w - 1, y + j, '│', s);
         }
-        self.put(x, y, '┌', s);
-        self.put(x + w - 1, y, '┐', s);
-        self.put(x, y + h - 1, '└', s);
-        self.put(x + w - 1, y + h - 1, '┘', s);
+        self.put(x, y, '╭', s);
+        self.put(x + w - 1, y, '╮', s);
+        self.put(x, y + h - 1, '╰', s);
+        self.put(x + w - 1, y + h - 1, '╯', s);
         if !title.is_empty() {
             self.text(x + 2, y, &format!(" {title} "), bold(s), w.saturating_sub(4));
         }
@@ -93,13 +97,19 @@ impl Screen {
     }
 
     pub fn flush(&self, out: &mut impl Write) -> io::Result<()> {
-        queue!(out, cursor::Hide)?;
+        // draw the whole frame at once to avoid flicker (ignored by terminals without support)
+        queue!(out, terminal::BeginSynchronizedUpdate, cursor::Hide)?;
         for y in 0..self.h {
             queue!(out, cursor::MoveTo(0, y as u16))?;
             let mut cur: Option<Style> = None;
             let mut buf = String::new();
             for x in 0..self.w {
                 let (ch, s) = self.cells[y * self.w + x];
+                // a double-width character must not push the rest of the line sideways
+                if x > 0 && !self.cells[y * self.w + x - 1].0.is_ascii() {
+                    queue!(out, Print(&buf), cursor::MoveTo(x as u16, y as u16))?;
+                    buf.clear();
+                }
                 if cur != Some(s) {
                     if !buf.is_empty() {
                         queue!(out, Print(&buf))?;
@@ -119,7 +129,7 @@ impl Screen {
                 queue!(out, Print(&buf))?;
             }
         }
-        queue!(out, SetAttribute(Attribute::Reset), ResetColor)?;
+        queue!(out, SetAttribute(Attribute::Reset), ResetColor, terminal::EndSynchronizedUpdate)?;
         out.flush()
     }
 }

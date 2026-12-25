@@ -122,6 +122,19 @@ pub fn toml_escape(s: &str) -> String {
 }
 
 /// Turn an instance name into something safe to use as a file/directory name.
+/// A new private directory under the system temporary directory.
+pub fn temp_dir(label: &str) -> std::io::Result<std::path::PathBuf> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("stewdio-{label}-{}-{nanos}-{n}", std::process::id()));
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(&dir)?;
+    Ok(dir)
+}
+
 pub fn sanitize_name(name: &str) -> String {
     let mut s: String = name
         .chars()

@@ -16,7 +16,7 @@ use crate::error::*;
 use crate::hjson::Value;
 use crate::model::*;
 use crate::project::Project;
-use crate::{api, assets, fsproj, net, rojo, ui, util};
+use crate::{api, ingredients, fsproj, net, rojo, ui, util};
 
 const PROTOCOL_VERSION: u32 = 5;
 const SERVER_VERSION: &str = "7.7.0";
@@ -120,7 +120,7 @@ fn load(source: &Source) -> CliResult<Snapshot> {
 }
 
 /// Changes whenever any file under `paths` is added, removed or modified.
-fn fingerprint(paths: &[PathBuf]) -> u64 {
+pub fn fingerprint(paths: &[PathBuf]) -> u64 {
     fn go(p: &Path, h: &mut DefaultHasher, depth: usize) {
         let Ok(md) = fs::metadata(p) else { return };
         if md.is_dir() {
@@ -642,7 +642,7 @@ fn handle(sh: &Shared, mut stream: TcpStream) -> std::io::Result<()> {
 
 fn known_assets(source: &Source) -> HashMap<String, u64> {
     match source {
-        Source::Stewdio(root) => assets::Registry::load(root).entries.iter().map(|(k, e)| (k.clone(), e.id)).collect(),
+        Source::Stewdio(root) => ingredients::Registry::load(root).entries.iter().map(|(k, e)| (k.clone(), e.id)).collect(),
         Source::Rojo(_) => HashMap::new(),
     }
 }

@@ -1,4 +1,4 @@
-# Stewdio v0.8
+# Stewdio v0.9
 
 A standalone Roblox place file toolkit: **decompile → edit → compile → upload**, no Roblox Studio required.
 
@@ -24,7 +24,8 @@ A standalone Roblox place file toolkit: **decompile → edit → compile → upl
 | `diff <a> <b>` | Compare two place/model files or project directories |
 | `tree`, `find <text>` | Print the hierarchy / search names, scripts and property values |
 | `open` | Compile and open the result in Roblox Studio (default program) |
-| `assets` | Manage `assets/`: `status`, `list`, `sync`, `forget` |
+| `ingredients import/upload/list/sync/forget` | Manage images, audio, models and video in `ingredients/` |
+| `stewally ...` | Wally-compatible package manager |
 | `rojo export` / `rojo import` | Convert between Stewdio and Rojo projects |
 | `serve [rojo project]` | Live sync to Studio through the Rojo plugin |
 | `edit <script>` | Open one script in your editor |
@@ -34,8 +35,8 @@ A standalone Roblox place file toolkit: **decompile → edit → compile → upl
 
     my-game/
     ├── Project.toml
-    ├── Assets.toml            # asset ids written by Stewdio (commit it)
-    ├── assets/                # files you reference as file://name.png
+    ├── Ingredients.toml            # asset ids written by Stewdio (commit it)
+    ├── ingredients/                # files you reference as file://name.png
     ├── Workspace/             # one folder per instance, each with Instance.data.hjson
     └── ServerScriptService/
         ├── Main.server.lua            # a script is a file ...
@@ -46,21 +47,21 @@ A standalone Roblox place file toolkit: **decompile → edit → compile → upl
 Scripts can have children like any other instance: put them in a folder with the script's name next to the script
 file (`Main.server.lua` + `Main/`). The older layout (a folder with `init.server.lua`) still loads.
 
-## Assets
+## Ingredients in your game
 
-Put files in `assets/` and refer to them as `file://<path inside assets/>` from scripts and instance properties:
+Put files in `ingredients/` and refer to them as `file://<path inside ingredients/>` from scripts and instance properties:
 
-    local icon = "file://ui/sprite.png"       -- assets/ui/sprite.png
+    local icon = "file://ui/sprite.png"       -- ingredients/ui/sprite.png
     Image: file://ui/sprite.png               -- in Instance.data.hjson
 
 On `compile` (and `upload`, `watch`) Stewdio finds every reference, uploads new or changed files with the Open Cloud
-Assets API using your API key, records the result in `Assets.toml`, and rewrites the references to
+Assets API using your API key, records the result in `Ingredients.toml`, and rewrites the references to
 `rbxassetid://<id>` in the compiled file (your sources keep `file://`). Unchanged files are never uploaded twice.
 
 - API key permissions: **asset:read** and **asset:write** (Assets API), plus **legacy-asset:manage** for the Decal → Image conversion. Uploads are owned by the key's owner, or set
-  `assets.creator_user_id` / `assets.creator_group_id` with `stewdio settings set`.
+  `ingredients.creator_user_id` / `ingredients.creator_group_id` with `stewdio settings set`.
 - Supported: png, jpg, bmp, tga (uploaded as Decals), mp3, ogg (Audio), fbx (Model), mp4, mov (Video).
-- `stewdio assets status|list|sync [--all] [--force]|forget <path>`; `compile --no-upload` fails instead of uploading,
+- `stewdio ingredients status|list|sync [--all] [--force]|forget <path>`; `compile --no-upload` fails instead of uploading,
   `compile --no-assets` leaves `file://` untouched. `validate` reports references to missing files.
 - Images are uploaded as Decals, but `rbxassetid://` needs the **Image** id behind the Decal. Stewdio converts it
   automatically: after an upload it downloads the Decal through the asset delivery API, reads the image id out of it and
@@ -81,7 +82,7 @@ write-back off.
 
 - By default, connecting never deletes Studio instances that are missing from the project. `--delete-unknown` mirrors the
   project exactly (review the plugin's confirmation first). Files deleted *while connected* are removed either way.
-- `file://` references are sent with the ids already in `Assets.toml` (nothing is uploaded; run `assets sync` first).
+- `file://` references are sent with the ids already in `Ingredients.toml` (nothing is uploaded; run `ingredients sync` first).
 - Rojo projects: `servePort`, `serveAddress` (loopback only), `placeId`, `gameId`, `servePlaceIds`, `blockedPlaceIds`
   and `globIgnorePaths` are honored.
 - Not served: attributes, and values Stewdio does not interpret. A file with a parse error pauses syncing until fixed.
@@ -98,6 +99,43 @@ write-back off.
 shell. It is deliberately **not** read from `Project.toml`, so a downloaded project cannot run programs. The explorer
 edits a temporary copy and takes the result when the editor exits (GUI editors that return at once: press Enter when
 done); Ctrl+S in the explorer then saves the project. `edit` and the plugin's "open scripts externally" edit the real file.
+
+## Ingredients (formerly Assets)
+
+    stewdio ingredients import                  # file picker (asks for a path if there is none)
+    stewdio ingredients import a.png --to ui
+    stewdio ingredients upload ui/a.png         # upload just this one
+    stewdio ingredients list
+
+Old projects keep working; `assets/`, `Assets.toml` and `[assets]` are renamed the first time you run
+`ingredients` or `settings`. `stewdio assets` still works.
+
+## Stewally
+
+    stewdio stewally add evaera/promise          # --server, --dev, --as Name
+    stewdio stewally install                     # or update, remove <Name>, list, search <text>
+    stewdio stewally alias                       # then just `stewally add ...`
+
+Reads `wally.toml` and uses the Wally registry. Rojo packages are converted to Stewdio files; Stewdio projects are
+copied as they are. `MyLib = { path = "../mylib" }` installs a local folder (Stewally only; Wally will not read it).
+Folders (the whole folder is replaced on install, and it must be one Stewally made or an empty one):
+
+    stewdio settings set stewally.shared ReplicatedStorage/Packages             # default
+    stewdio settings set stewally.server ServerScriptService/ServerPackages     # default
+    stewdio settings set stewally.dev ReplicatedStorage/DevPackages             # default
+
+### Publishing
+
+    stewdio stewally login                                   # GitHub code; same login as `wally login`
+    stewdio stewally publish --path ReplicatedStorage/MyLib --dry-run
+    stewdio stewally publish --path ReplicatedStorage/MyLib
+
+Set `name = "your-github-username/my-lib"` in `wally.toml` first. The ModuleScript (with its children) is converted to
+a Rojo package, checked to convert back unchanged, and uploaded after you confirm. Published versions cannot be
+replaced. Inside a package, require dependencies as `script.Parent.Name`, as with Wally. `--path` can be left out for a
+model project with one root, or saved with `stewdio settings set stewally.package <path>`.
+
+Not supported: private-registry reads and fallback registries.
 
 ## Rojo conversion
 
@@ -146,32 +184,31 @@ Options: `--name`, `--path`, `--version <n>`, `--no-scripts`, `--profile`. The p
 
 ## Explorer
 
-`stewdio explorer` opens the project in a split terminal view: the **instance tree** on top and the **properties** of
-the selected instance below. Rows are indented by depth; `▸` marks a closed instance with children and `▾` an open one.
+    stewdio explorer
+
+Two panes (stacked on narrow terminals) with a highlighted source preview for scripts. `/` filters live (`:Part` by
+class), `Ctrl+K` opens the command palette, `?` lists every key. Enter opens a script or expands, Space or right-click
+opens the actions menu, double-click opens. `Ctrl+Z`/`Ctrl+Y` undo and redo, `F5` reloads from disk, and saving asks
+before overwriting files that changed outside the explorer. Expanded folders and the selection are remembered.
 
 | Key | Action |
 |---|---|
-| Up / Down, PgUp / PgDn | Move |
-| Right / Left | Open / close (or jump to the parent) |
-| Space / Enter | Action menu: **Edit, Rename, Cut, Copy, Paste, Add, Insert child, Delete** |
-| `a` | **Add** a new instance as the sibling directly below the selected one |
-| `i` | Insert a child |
-| `e` `r` `c` `x` `d` | Edit, rename, copy, cut, delete shortcuts |
-| Ctrl+P | Paste the copied/cut instances into the selected parent |
-| Tab | Switch between the explorer and the properties tab |
-| Ctrl+S / Ctrl+Z | Save the project to disk / undo |
-| `/` then `n` | Find instance by name / next match |
+| `?` / `Ctrl+K` | Help / command palette |
+| Arrows or `h j k l` | Move, collapse, expand |
+| `Enter` / `Space` | Open script or expand / actions menu |
+| `e` `r` `i` `a` | Edit, rename, insert child, add sibling |
+| `c` `x` `Ctrl+P` | Copy, cut, paste |
+| `d` / `Ctrl+D` | Delete / duplicate |
+| `/` then `n` | Live filter / next match |
 | `*` / `-` | Expand all / collapse all |
-| `q` | Quit (asks about unsaved changes) |
+| `Tab` | Switch between tree and properties |
+| `Ctrl+S` `Ctrl+Z` `Ctrl+Y` | Save, undo, redo |
 
-**Edit** on a Script, LocalScript or ModuleScript opens a full-screen script editor (Luau syntax highlighting, block
-balance diagnostics, auto-indent, find, undo). **Ctrl+X exits** the editor; Ctrl+S applies without leaving. **Edit** on any
-other instance moves to the properties tab. The **properties tab lists every savable property of the class** (grouped by category, like Studio). Properties you have
-not set show their default value in grey; Enter on one creates it with the value you type (enum names such as `Wood` are
-accepted), `r` / Delete resets a set property back to its default. This needs `stewdio api update`; without the data only
-the properties that are set are listed. Defaults come from the dump when it has them, plus a small built-in table.
-Ctrl+D duplicates the selected instance. The mouse works too (click rows and menu items,
-scroll wheel). Saving moves the old instance folders to `.stewdio/backup/` first (the newest 5 are kept).
+The built-in script editor has Luau highlighting, block-balance diagnostics, auto-indent, find and undo; `Ctrl+X` exits
+and `Ctrl+S` applies without leaving. The properties pane lists every savable property of the class, grouped by category.
+Unset ones show their default in grey; Enter sets one (enum names such as `Wood` work) and `r` / Delete resets it. This
+needs `stewdio api update`; without it only set properties are listed. Saving moves the old instance folders to
+`.stewdio/backup/` first (the newest 5 are kept).
 
 ## Compression
 

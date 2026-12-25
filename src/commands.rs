@@ -6,7 +6,7 @@ use crate::error::*;
 use crate::fsproj::{self, WriteOptions};
 use crate::model::*;
 use crate::project::{self, xml_from_ext, Project};
-use crate::{api, assets, rbxl, rbxlx, ui, util, validate};
+use crate::{api, ingredients, rbxl, rbxlx, ui, util, validate};
 
 fn say(quiet: bool, msg: &str) {
     if !quiet {
@@ -155,8 +155,8 @@ pub fn new_project(a: NewArgs) -> CliResult<()> {
     let kind = if model { "model" } else { "place" };
     fs::write(dir.join("Project.toml"), project::render_project_toml(&project_name, kind, &template))?;
     fs::write(dir.join(".stewdioignore"), project::DEFAULT_IGNORE)?;
-    fs::create_dir_all(dir.join(assets::DIR))?;
-    fs::write(dir.join(assets::DIR).join(".gitkeep"), "")?;
+    fs::create_dir_all(dir.join(ingredients::DIR))?;
+    fs::write(dir.join(ingredients::DIR).join(".gitkeep"), "")?;
 
     println!("Created {kind} project '{}' at {}", project_name, dir.display());
     println!("\nNext steps:\n  cd {}\n  stewdio compile", dir.display());
@@ -253,7 +253,7 @@ pub struct CompileArgs {
     /// Leave file:// asset references untouched (no upload, no rewriting)
     #[arg(long)]
     pub no_assets: bool,
-    /// Do not upload new or changed assets (fails if any are missing from Assets.toml)
+    /// Do not upload new or changed assets (fails if any are missing from Ingredients.toml)
     #[arg(long)]
     pub no_upload: bool,
 }
@@ -355,8 +355,8 @@ pub fn build(project: &Project, a: &CompileArgs) -> CliResult<BuildResult> {
     let asset_plan = if a.no_assets {
         None
     } else {
-        let known = assets::known_files(&project.root);
-        let col = assets::collect(&roots, &known);
+        let known = ingredients::known_files(&project.root);
+        let col = ingredients::collect(&roots, &known);
         errors.extend(col.missing);
         Some((known, col.refs))
     };
@@ -381,12 +381,12 @@ pub fn build(project: &Project, a: &CompileArgs) -> CliResult<BuildResult> {
     let mut asset_uploads = 0;
     if let Some((known, refs)) = asset_plan {
         if !refs.is_empty() {
-            let res = assets::ensure_uploaded(
+            let res = ingredients::ensure_uploaded(
                 project,
                 &refs,
-                &assets::SyncOpts { allow_upload: !a.no_upload, force: false, quiet: q, profile: None },
+                &ingredients::SyncOpts { allow_upload: !a.no_upload, force: false, quiet: q, profile: None },
             )?;
-            assets::rewrite(&mut roots, &known, &res.ids);
+            ingredients::rewrite(&mut roots, &known, &res.ids);
             asset_count = refs.len();
             asset_uploads = res.uploaded;
         }
@@ -646,10 +646,10 @@ pub fn validate_project(a: ValidateArgs) -> CliResult<()> {
         warnings.extend(fill.warnings);
     }
     {
-        let known = assets::known_files(&project.root);
-        let col = assets::collect(&loaded.roots, &known);
+        let known = ingredients::known_files(&project.root);
+        let col = ingredients::collect(&loaded.roots, &known);
         errors.extend(col.missing);
-        let reg = assets::Registry::load(&project.root);
+        let reg = ingredients::Registry::load(&project.root);
         for r in &col.refs {
             if !reg.entries.contains_key(r) {
                 warnings.push(format!("asset '{r}' has not been uploaded yet (it is uploaded on the next compile)"));
