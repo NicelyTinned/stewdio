@@ -208,6 +208,7 @@ enum Purpose {
     Add(String),
     Tags(String),
     Run,
+    AddPackage,
 }
 
 struct Input {
@@ -1223,6 +1224,14 @@ impl App {
             Purpose::Insert(parent) => self.insert(parent, &text),
             Purpose::Add(id) => self.add_below(id, &text),
             Purpose::Run => self.request_tool(split_args(&text)),
+            Purpose::AddPackage => {
+                let typed = split_args(&text);
+                if !typed.is_empty() {
+                    let mut args = vec!["stewally".to_string(), "add".to_string()];
+                    args.extend(typed);
+                    self.request_tool(args);
+                }
+            }
         }
     }
 

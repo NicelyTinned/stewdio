@@ -45,9 +45,30 @@ enum Cmd {
     /// Remove a dependency by the name you require it by, and reinstall
     Remove { alias: String },
     /// Install the dependencies in wally.toml, keeping the versions in wally.lock
-    Install,
+    Install {
+        /// Fail instead of changing wally.lock (for CI)
+        #[arg(long)]
+        locked: bool,
+    },
     /// Install the newest versions that wally.toml allows
-    Update,
+    Update {
+        /// Only these (dependency names or scope/name); everything if none are given
+        packages: Vec<String>,
+    },
+    /// Zip the package as it would be published
+    Package {
+        /// Where to write the zip
+        #[arg(long, default_value = "package.zip")]
+        output: PathBuf,
+        /// Only list the files
+        #[arg(long)]
+        list: bool,
+        /// The ModuleScript to package, such as ReplicatedStorage/MyLib
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// Print wally.toml as JSON
+    ManifestToJson,
     /// Show the installed packages
     List,
     /// Search the registry
@@ -517,6 +538,17 @@ fn lua_str(s: &str) -> String {
 
 const SERVICES: &[&str] = &["ReplicatedStorage", "ReplicatedFirst", "ServerScriptService", "ServerStorage", "StarterGui", "StarterPack", "StarterPlayer", "Workspace", "Lighting", "SoundService", "TestService"];
 
+impl Realm {
+    /// The folder at the project root that holds this realm's packages.
+    fn disk_name(self) -> &'static str {
+        match self {
+            Realm::Shared => "Packages",
+            Realm::Server => "ServerPackages",
+            Realm::Dev => "DevPackages",
+        }
+    }
+}
+
 fn targets(project: &Project) -> CliResult<Vec<Target>> {
     let model = project.is_model();
     let s = &project.file.stewally;
@@ -552,7 +584,7 @@ fn check_replaceable(dir: &Path) -> CliResult<()> {
         Ok(())
     } else {
         Err(fail(format!(
-            "{} already has files that Stewally did not install; move them, or choose another folder with `stewdio settings set stewally.shared <path>`",
+            "{} already has files that Stewally did not install; move them somewhere else first",
             dir.display()
         )))
     }
@@ -607,19 +639,22 @@ fn ensure_parents(root: &Path, parts: &[String], model: bool) -> CliResult<PathB
     Ok(dir.join(&parts[parts.len() - 1]))
 }
 
-fn install(project: &Project, fresh: bool) -> CliResult<()> {
+/// `refresh`: `None` keeps wally.lock, an empty list updates everything, otherwise only those named.
+fn install(project: &Project, refresh: Option<&[String]>, frozen: bool) -> CliResult<()> {
     let root = &project.root;
     let (manifest, deps) = read_manifest(root)?;
     let meta = |k: &str, d: &str| manifest.get("package").and_then(|p| p.get(k)).and_then(|v| v.as_str()).unwrap_or(d).to_string();
     let index_url = meta("registry", DEFAULT_REGISTRY);
     let targets = targets(project)?;
-    let dirs: Vec<PathBuf> = targets.iter().map(|t| t.parts.iter().fold(root.clone(), |d, p| d.join(p))).collect();
+    let model = project.is_model();
+    let inside = |t: &Target| t.parts.iter().fold(root.clone(), |d, p| d.join(p));
+    let dirs: Vec<PathBuf> = targets.iter().map(|t| if model { inside(t) } else { root.join(t.realm.disk_name()) }).collect();
     for d in &dirs {
         check_replaceable(d)?;
     }
 
     let mut locked = BTreeSet::new();
-    if !fresh {
+    if refresh.map_or(true, |names| !names.is_empty()) {
         let lock: toml::Table = fs::read_to_string(root.join(LOCK)).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default();
         for p in lock.get("package").and_then(|p| p.as_array()).into_iter().flatten() {
             let get = |k: &str| p.get(k).and_then(|v| v.as_str());
@@ -628,9 +663,36 @@ fn install(project: &Project, fresh: bool) -> CliResult<()> {
             }
         }
     }
+    for wanted in refresh.unwrap_or_default() {
+        let name = deps
+            .iter()
+            .find_map(|d| match &d.spec {
+                Spec::Registry { name, .. } if &d.alias == wanted => Some(name.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| wanted.clone());
+        let before = locked.len();
+        locked.retain(|(n, _)| n != &name);
+        if before == locked.len() && !deps.iter().any(|d| &d.alias == wanted) {
+            return Err(fail(format!("'{wanted}' is not an installed package")));
+        }
+    }
     let registry = Registry::new(&index_url)?;
     ui::step("Resolving dependencies...");
     let g = resolve(deps, &registry, &locked)?;
+    if frozen {
+        let resolved: BTreeSet<(String, Version)> = g
+            .packages
+            .iter()
+            .filter_map(|p| match &p.source {
+                Source::Registry { name, version } => Some((name.clone(), version.clone())),
+                Source::Path(_) => None,
+            })
+            .collect();
+        if resolved != locked {
+            return Err(fail(format!("{LOCK} is out of date; run `stewdio stewally install` without --locked")));
+        }
+    }
 
     // Everything is downloaded and converted before the project is touched.
     let stage = util::temp_dir("stewally")?;
@@ -688,7 +750,7 @@ fn install(project: &Project, fresh: bool) -> CliResult<()> {
         for ((t, dest), out) in targets.iter().zip(&dirs).zip(built) {
             match out {
                 Some(out) => {
-                    ensure_parents(root, &t.parts, project.is_model())?;
+                    ensure_parents(root, &t.parts, model)?;
                     if dest.exists() {
                         fs::remove_dir_all(dest)?;
                     }
@@ -697,6 +759,12 @@ fn install(project: &Project, fresh: bool) -> CliResult<()> {
                 }
                 None if dest.join("_Index").is_dir() => fs::remove_dir_all(dest)?,
                 None => {}
+            }
+            // older versions installed inside the service folders
+            let old = inside(t);
+            if old != *dest && old.join("_Index").is_dir() {
+                fs::remove_dir_all(&old)?;
+                ui::step(&format!("Moved {} to {}", t.parts.join("/"), t.realm.disk_name()));
             }
         }
         Ok(())
@@ -718,8 +786,14 @@ fn install(project: &Project, fresh: bool) -> CliResult<()> {
     for w in warnings.iter().take(10) {
         ui::warning(w);
     }
-    let shared = targets[0].parts.join("/");
-    ui::success(&format!("Installed {} package(s); shared packages are in {shared}", g.packages.len()));
+    ui::success(&format!("Installed {} package(s)", g.packages.len()));
+    for (t, dest) in targets.iter().zip(&dirs) {
+        let count = g.packages.iter().filter(|p| p.origin == t.realm).count();
+        if count > 0 {
+            let dir = dest.strip_prefix(root).unwrap_or(dest).display();
+            println!("  {dir}/  {count} package(s), in game at {}", t.parts.join("/"));
+        }
+    }
     Ok(())
 }
 
@@ -784,7 +858,7 @@ fn init(project: &Project) -> CliResult<()> {
     fs::write(
         &path,
         format!(
-            "[package]\nname = \"stewdio/{}\"\nversion = \"0.1.0\"\nregistry = \"{DEFAULT_REGISTRY}\"\nrealm = \"shared\"\n\n[dependencies]\n",
+            "[package]\nname = \"stewdio/{}\"\nversion = \"0.1.0\"\nregistry = \"{DEFAULT_REGISTRY}\"\nrealm = \"shared\"\n\n[dependencies]\n\n[server-dependencies]\n\n[dev-dependencies]\n",
             slug(&project.file.project.name)
         ),
     )?;
@@ -799,7 +873,7 @@ fn change_manifest(project: &Project, edit: impl FnOnce(&mut toml_edit::Document
     let mut doc: toml_edit::DocumentMut = old.parse().map_err(|e| CliError::new(PARSE, format!("invalid {MANIFEST}: {e}")))?;
     edit(&mut doc)?;
     fs::write(&path, doc.to_string())?;
-    install(project, false).inspect_err(|_| {
+    install(project, None, false).inspect_err(|_| {
         let _ = fs::write(&path, &old);
     })
 }
@@ -910,12 +984,49 @@ fn alias(shell: Option<Shell>, print: bool) -> CliResult<()> {
     Ok(())
 }
 
+fn need_manifest(project: &Project) -> CliResult<()> {
+    if project.root.join(MANIFEST).is_file() {
+        return Ok(());
+    }
+    Err(fail(format!("no {MANIFEST} here; run `stewdio stewally init` or `stewdio stewally add <scope/name>`")))
+}
+
+fn json_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn to_json(v: &toml::Value) -> String {
+    match v {
+        toml::Value::String(s) => json_string(s),
+        toml::Value::Array(a) => format!("[{}]", a.iter().map(to_json).collect::<Vec<_>>().join(",")),
+        toml::Value::Table(t) => {
+            let fields: Vec<String> = t.iter().map(|(k, v)| format!("{}:{}", json_string(k), to_json(v))).collect();
+            format!("{{{}}}", fields.join(","))
+        }
+        toml::Value::Datetime(d) => json_string(&d.to_string()),
+        other => other.to_string(),
+    }
+}
+
 pub fn run(a: StewallyArgs) -> CliResult<()> {
     match a.cmd {
         Cmd::Alias { shell, print } => alias(shell, print),
         Cmd::Login { token } => publish::login(token),
         Cmd::Logout => publish::logout(),
         Cmd::Publish { path, dry_run, yes, token } => publish::publish(path, dry_run, yes, token),
+        Cmd::Package { output, list, path } => publish::package(path, output, list),
         Cmd::Search { query } => {
             let registry = match Project::current().ok().and_then(|p| read_manifest(&p.root).ok()) {
                 Some((m, _)) => Registry::new(m.get("package").and_then(|p| p.get("registry")).and_then(|v| v.as_str()).unwrap_or(DEFAULT_REGISTRY))?,
@@ -953,11 +1064,19 @@ pub fn run(a: StewallyArgs) -> CliResult<()> {
                         Ok(())
                     })
                 }
-                Cmd::Install | Cmd::Update => {
-                    if !project.root.join(MANIFEST).is_file() {
-                        return Err(fail(format!("no {MANIFEST} here; run `stewdio stewally init` or `stewdio stewally add <scope/name>`")));
-                    }
-                    install(&project, matches!(cmd, Cmd::Update))
+                Cmd::Install { locked } => {
+                    need_manifest(&project)?;
+                    install(&project, None, locked)
+                }
+                Cmd::Update { packages } => {
+                    need_manifest(&project)?;
+                    install(&project, Some(&packages), false)
+                }
+                Cmd::ManifestToJson => {
+                    need_manifest(&project)?;
+                    let (table, _) = read_manifest(&project.root)?;
+                    println!("{}", to_json(&toml::Value::Table(table)));
+                    Ok(())
                 }
                 Cmd::List => {
                     let (_, deps) = read_manifest(&project.root)?;

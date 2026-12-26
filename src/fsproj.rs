@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::hjson::{self, Value};
 use crate::ignore::IgnoreSet;
 use crate::model::*;
+use crate::project::Project;
 use crate::util;
 
 const RESERVED: &[&str] = &[
@@ -127,6 +128,70 @@ fn write_instance(
     write_children(&d, &inst.children, opts, warnings)
 }
 
+// ------------------------------------------------------ package folders
+
+/// Stewally's folders at the project root (as in Wally), and where each appears in the game.
+/// Model projects have no services, so their package folders are ordinary folders.
+pub fn package_mounts(root: &Path, model: bool) -> Vec<(&'static str, Vec<String>)> {
+    if model {
+        return Vec::new();
+    }
+    let set = Project::load(root).map(|p| p.file.stewally).unwrap_or_default();
+    [
+        ("Packages", set.shared, "ReplicatedStorage/Packages"),
+        ("ServerPackages", set.server, "ServerScriptService/ServerPackages"),
+        ("DevPackages", set.dev, "ReplicatedStorage/DevPackages"),
+    ]
+    .into_iter()
+    .map(|(disk, path, default)| {
+        let path = path.unwrap_or_else(|| default.to_string());
+        (disk, path.split('/').filter(|p| !p.is_empty()).map(str::to_string).collect::<Vec<String>>())
+    })
+    .filter(|(_, parts)| parts.len() >= 2)
+    .collect()
+}
+
+/// Put a package folder at `parts`, making the service and folders above it if needed.
+/// False if something that is not a package folder is already there.
+fn attach(roots: &mut Vec<Instance>, parts: &[String], mut inst: Instance) -> bool {
+    let Some((name, parents)) = parts.split_last() else { return false };
+    let mut list = roots;
+    for (n, part) in parents.iter().enumerate() {
+        let i = match list.iter().position(|c| &c.name == part) {
+            Some(i) => i,
+            None => {
+                let class = if n == 0 { part.as_str() } else { "Folder" };
+                list.push(Instance::new(&format!("auto:{}", parts[..=n].join("/")), class, part));
+                list.len() - 1
+            }
+        };
+        list = &mut list[i].children;
+    }
+    if let Some(i) = list.iter().position(|c| &c.name == name) {
+        if !list[i].children.iter().any(|c| c.name == "_Index") {
+            return false;
+        }
+        list.remove(i); // left over from an install by an older version
+    }
+    inst.name = name.clone();
+    list.push(inst);
+    true
+}
+
+/// Take the package folder at `parts` out of the tree.
+fn detach(list: &mut Vec<Instance>, parts: &[String]) -> Option<Instance> {
+    let (first, rest) = parts.split_first()?;
+    let i = list.iter().position(|c| &c.name == first)?;
+    if rest.is_empty() {
+        return list[i].children.iter().any(|c| c.name == "_Index").then(|| list.remove(i));
+    }
+    detach(&mut list[i].children, rest)
+}
+
+fn is_package_dir(dir: &Path) -> bool {
+    dir.join("_Index").is_dir() && dir.join("Instance.data.hjson").is_file()
+}
+
 // ------------------------------------------------------------- reading
 
 pub struct Diag {
@@ -149,6 +214,7 @@ struct Loader {
 pub fn load(root: &Path, model: bool) -> Loaded {
     let mut l = Loader { ignore: IgnoreSet::load(root), diags: Vec::new(), ignored: 0 };
     let mut roots = Vec::new();
+    let mounts = package_mounts(root, model);
     for (name, p, is_dir) in l.entries(root) {
         if name.starts_with('.') || name == "Project.toml" || (is_dir && (name == "assets" || name == "ingredients")) {
             continue;
@@ -160,8 +226,22 @@ pub fn load(root: &Path, model: bool) -> Loaded {
         if !is_dir {
             continue; // loose files at the project root (README, .gitignore, ...)
         }
+        if mounts.iter().any(|m| m.0 == name) && is_package_dir(&p) {
+            continue; // placed inside its service below
+        }
         if let Some(i) = l.load_dir(&p, &name, !model) {
             roots.push(i);
+        }
+    }
+    for (disk, parts) in &mounts {
+        let dir = root.join(disk);
+        if !is_package_dir(&dir) || l.ignore.is_ignored(disk, true) {
+            continue;
+        }
+        if let Some(i) = l.load_dir(&dir, disk, false) {
+            if !attach(&mut roots, parts, i) {
+                l.err(format!("{disk}/ belongs at {}, but something else is already there", parts.join("/")));
+            }
         }
     }
     Loaded { roots, diags: l.diags, ignored: l.ignored }
@@ -462,6 +542,17 @@ pub fn save_project(root: &Path, model: bool, roots: &[Instance]) -> io::Result<
     let ignore = IgnoreSet::load(root);
     let backup = root.join(".stewdio").join("backup").join(util::now_secs().to_string());
     let mut moved = false;
+    // package folders are saved at the project root, not inside their services
+    let mut roots = roots.to_vec();
+    let mut packages = Vec::new();
+    for (disk, parts) in package_mounts(root, model) {
+        if ignore.is_ignored(disk, true) || roots.iter().any(|r| r.name == disk) {
+            continue;
+        }
+        if let Some(i) = detach(&mut roots, &parts) {
+            packages.push((disk, i));
+        }
+    }
     for e in fs::read_dir(root)?.flatten() {
         let p = e.path();
         let name = e.file_name().to_string_lossy().to_string();
@@ -475,7 +566,13 @@ pub fn save_project(root: &Path, model: bool, roots: &[Instance]) -> io::Result<
         }
     }
     let mut warnings = Vec::new();
-    write_children(root, roots, &WriteOptions { write_scripts: true }, &mut warnings)?;
+    write_children(root, &roots, &WriteOptions { write_scripts: true }, &mut warnings)?;
+    for (disk, inst) in &packages {
+        let dir = root.join(disk);
+        fs::create_dir_all(&dir)?;
+        write_meta(&dir, inst)?;
+        write_children(&dir, &inst.children, &WriteOptions { write_scripts: true }, &mut warnings)?;
+    }
     prune_backups(root, 5);
     Ok(if moved { Some(backup) } else { None })
 }
@@ -490,5 +587,25 @@ fn prune_backups(root: &Path, keep: usize) {
     while names.len() > keep {
         let n = names.remove(0);
         let _ = fs::remove_dir_all(dir.join(n));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packages_live_at_the_root_and_load_into_their_service() {
+        let dir = util::temp_dir("mount-test").unwrap();
+        let mut service = Instance::new("a", "ReplicatedStorage", "ReplicatedStorage");
+        let mut packages = Instance::new("b", "Folder", "Packages");
+        packages.children.push(Instance::new("c", "Folder", "_Index"));
+        service.children.push(packages);
+        save_project(&dir, false, &[service]).unwrap();
+        assert!(dir.join("Packages/_Index").is_dir());
+        assert!(!dir.join("ReplicatedStorage/Packages").exists());
+        let loaded = load(&dir, false);
+        assert_eq!(loaded.roots[0].children[0].name, "Packages");
+        fs::remove_dir_all(dir).unwrap();
     }
 }

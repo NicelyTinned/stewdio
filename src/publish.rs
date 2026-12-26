@@ -321,6 +321,36 @@ fn confirm(question: &str) -> bool {
     matches!(line.trim(), "y" | "Y" | "yes")
 }
 
+/// `stewally package`: the zip that publishing would upload, without uploading it.
+pub fn package(path: Option<String>, output: PathBuf, list_only: bool) -> CliResult<()> {
+    let project = Project::current()?;
+    let manifest = fs::read_to_string(project.root.join("wally.toml"))
+        .map_err(|_| fail("no wally.toml here; run `stewdio stewally init` and set the package name"))?;
+    let info = read_info(&manifest)?;
+    let stage = util::temp_dir("package")?;
+    let result = (|| -> CliResult<()> {
+        let pkg = stage.join("pkg");
+        fs::create_dir_all(&pkg)?;
+        for w in build(&project, &manifest, &info, path.as_deref(), &pkg)? {
+            ui::warning(&w);
+        }
+        let mut list = Vec::new();
+        files(&pkg, "", &mut list)?;
+        list.sort();
+        if list_only {
+            for (name, _) in &list {
+                println!("{name}");
+            }
+        } else {
+            fs::write(&output, zip_up(&list)?)?;
+            ui::success(&format!("Wrote {}", output.display()));
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&stage);
+    result
+}
+
 pub fn publish(path: Option<String>, dry_run: bool, yes: bool, token: Option<String>) -> CliResult<()> {
     let project = Project::current()?;
     let manifest = fs::read_to_string(project.root.join("wally.toml"))

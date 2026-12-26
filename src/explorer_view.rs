@@ -112,6 +112,7 @@ pub enum Cmd {
     Menu,
     /// Ask for any stewdio command line.
     Prompt,
+    AddPackage,
     Run(&'static [&'static str]),
 }
 
@@ -135,6 +136,7 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("Keyboard help", "?", Cmd::Help),
     ("Open menu bar", "m", Cmd::Menu),
     ("Run a stewdio command", "", Cmd::Prompt),
+    ("Add package", "", Cmd::AddPackage),
     ("Quit", "q", Cmd::Quit),
 ];
 
@@ -184,7 +186,9 @@ const BAR_MENUS: &[(&str, &[Entry])] = &[
     ]),
     ("Tools", &[
         ("Run command…", "", Cmd::Prompt),
+        ("Add package…", "", Cmd::AddPackage),
         ("Install packages", "", Cmd::Run(&["stewally", "install"])),
+        ("Update packages", "", Cmd::Run(&["stewally", "update"])),
         ("Update API data", "", Cmd::Run(&["api", "update"])),
         ("Log in (API key)", "", Cmd::Run(&["auth", "login"])),
         ("Doctor", "", Cmd::Run(&["doctor"])),
@@ -365,6 +369,7 @@ impl App {
             Cmd::Palette => self.mode = Mode::Palette(String::new(), 0),
             Cmd::Menu => self.mode = Mode::Bar(0, 0),
             Cmd::Prompt => self.prompt("Run: stewdio …", "", Purpose::Run),
+            Cmd::AddPackage => self.prompt("Add: scope/name [--server|--dev]", "", Purpose::AddPackage),
             Cmd::Run(args) => self.request_tool(args.iter().map(|a| a.to_string()).collect()),
         }
         false

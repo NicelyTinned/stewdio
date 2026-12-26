@@ -1,4 +1,4 @@
-# Stewdio v0.10
+# Stewdio v0.11
 
 A standalone Roblox place file toolkit: **decompile → edit → compile → upload**, no Roblox Studio required.
 
@@ -113,16 +113,22 @@ Old projects keep working; `assets/`, `Assets.toml` and `[assets]` are renamed t
 ## Stewally
 
     stewdio stewally add evaera/promise          # --server, --dev, --as Name
-    stewdio stewally install                     # or update, remove <Name>, list, search <text>
+    stewdio stewally install                     # --locked fails if wally.lock would change (CI)
+    stewdio stewally update                      # or update <Name>; also remove <Name>, list, search <text>
+    stewdio stewally package --list              # also manifest-to-json
     stewdio stewally alias                       # then just `stewally add ...`
 
 Reads `wally.toml` and uses the Wally registry. Rojo packages are converted to Stewdio files; Stewdio projects are
 copied as they are. `MyLib = { path = "../mylib" }` installs a local folder (Stewally only; Wally will not read it).
-Folders (the whole folder is replaced on install, and it must be one Stewally made or an empty one):
+Like Wally, packages are installed into separate folders at the project root: `Packages/` (shared), `ServerPackages/`
+and `DevPackages/`. Each is replaced on install. In a place project they appear in the game at these paths, which you
+can change (model projects have no services, so there the setting is the folder itself):
 
     stewdio settings set stewally.shared ReplicatedStorage/Packages             # default
     stewdio settings set stewally.server ServerScriptService/ServerPackages     # default
     stewdio settings set stewally.dev ReplicatedStorage/DevPackages             # default
+
+Packages installed by 0.10 or older move to the root folders on the next `install`.
 
 ### Publishing
 
