@@ -16,7 +16,10 @@ mod tui;
 mod config;
 mod cred;
 mod error;
+mod form;
 mod fsproj;
+mod import;
+mod propform;
 mod hjson;
 mod http;
 mod ignore;
@@ -114,6 +117,8 @@ enum Command {
         /// A .rbxl or .rbxm file
         file: std::path::PathBuf,
     },
+    /// Insert a .rbxm, .rbxmx, .fbx, .glb, .gltf or .obj model into the project
+    Import(import::ImportArgs),
     /// Display Stewdio version
     Version,
 }
@@ -166,6 +171,7 @@ fn run(cli: Cli) -> CliResult<()> {
             }
             Ok(())
         }
+        Command::Import(a) => import::run(a),
         Command::Version => {
             println!("stewdio {}", env!("CARGO_PKG_VERSION"));
             Ok(())

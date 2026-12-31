@@ -1,4 +1,4 @@
-# Stewdio v0.11
+# Stewdio v0.12
 
 A standalone Roblox place file toolkit: **decompile → edit → compile → upload**, no Roblox Studio required.
 
@@ -60,7 +60,8 @@ Assets API using your API key, records the result in `Ingredients.toml`, and rew
 
 - API key permissions: **asset:read** and **asset:write** (Assets API), plus **legacy-asset:manage** for the Decal → Image conversion. Uploads are owned by the key's owner, or set
   `ingredients.creator_user_id` / `ingredients.creator_group_id` with `stewdio settings set`.
-- Supported: png, jpg, bmp, tga (uploaded as Decals), mp3, ogg (Audio), fbx (Model), mp4, mov (Video).
+- Supported: png, jpg, bmp, tga (uploaded as Decals), mp3, ogg, wav, flac (Audio), fbx, gltf, glb, rbxm, rbxmx (Model),
+  `*.anim.rbxm(x)` (Animation), mp4, mov (Video). Roblox accepts up to 20 MB per file.
 - `stewdio ingredients status|list|sync [--all] [--force]|forget <path>`; `compile --no-upload` fails instead of uploading,
   `compile --no-assets` leaves `file://` untouched. `validate` reports references to missing files.
 - Images are uploaded as Decals, but `rbxassetid://` needs the **Image** id behind the Decal. Stewdio converts it
@@ -222,6 +223,24 @@ and `Ctrl+S` applies without leaving. The properties pane lists every savable pr
 Unset ones show their default in grey; Enter sets one (enum names such as `Wood` work) and `r` / Delete resets it. This
 needs `stewdio api update`; without it only set properties are listed. Saving moves the old instance folders to
 `.stewdio/backup/` first (the newest 5 are kept).
+
+## Editing properties and using tools
+
+Enter on a property opens a popup made for its type: a colour picker, a list for enums and references, separate boxes
+for vectors, UDim2 and CFrame (rotation in degrees), keypoint rows for sequences. Asset properties take an id, an
+existing ingredient, or a file path (the file is copied into `ingredients/`). Tools and Project menu entries open a form
+first, then run in a popup window. In popups: Tab moves, Ctrl+S accepts, Esc cancels. The colour picker needs a
+true-colour terminal to show exact shades (typing a hex code works everywhere).
+
+## Importing models
+
+    stewdio import chair.rbxm --into Workspace/Props
+    stewdio import hero.fbx --starter-character
+
+`.rbxm` / `.rbxmx` are inserted as they are. `.fbx`, `.glb`, `.gltf` (self-contained) and `.obj` are uploaded as Model
+assets and downloaded back, so this needs an API key with asset:read, asset:write and legacy-asset:manage. OBJ is
+converted to GLB first (no materials). A rigged model becomes a Character (HumanoidRootPart, Motor6D joints, Humanoid);
+`--no-character` turns that off. Check skinned meshes in Studio: if Roblox returns no bones, the mesh will not animate.
 
 ## Compression
 

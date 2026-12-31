@@ -184,6 +184,8 @@ pub fn file_hash(path: &Path) -> std::io::Result<String> {
 /// Roblox asset type and MIME type for a file, decided by its extension.
 pub fn type_for(rel: &str) -> Result<(&'static str, &'static str), String> {
     let ext = Path::new(rel).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    // `name.anim.rbxm` is an animation; any other Roblox file is a model
+    let animation = rel.to_lowercase().contains(".anim.rbxm");
     match ext.as_str() {
         "png" => Ok(("Decal", "image/png")),
         "jpg" | "jpeg" => Ok(("Decal", "image/jpeg")),
@@ -191,10 +193,18 @@ pub fn type_for(rel: &str) -> Result<(&'static str, &'static str), String> {
         "tga" => Ok(("Decal", "image/tga")),
         "mp3" => Ok(("Audio", "audio/mpeg")),
         "ogg" => Ok(("Audio", "audio/ogg")),
+        "wav" => Ok(("Audio", "audio/wav")),
+        "flac" => Ok(("Audio", "audio/flac")),
         "fbx" => Ok(("Model", "model/fbx")),
+        "gltf" => Ok(("Model", "model/gltf+json")),
+        "glb" => Ok(("Model", "model/gltf-binary")),
+        "rbxm" | "rbxmx" if animation => Ok(("Animation", "model/x-rbxm")),
+        "rbxm" | "rbxmx" => Ok(("Model", "model/x-rbxm")),
         "mp4" => Ok(("Video", "video/mp4")),
         "mov" => Ok(("Video", "video/mov")),
-        _ => Err(format!("'{rel}': unsupported asset type (supported: png, jpg, bmp, tga, mp3, ogg, fbx, mp4, mov)")),
+        _ => Err(format!(
+            "'{rel}': unsupported asset type (supported: png, jpg, bmp, tga, mp3, ogg, wav, flac, fbx, gltf, glb, rbxm, rbxmx, mp4, mov)"
+        )),
     }
 }
 
@@ -439,6 +449,9 @@ fn api_error(status: u16, body: &[u8]) -> CliError {
 /// Upload one file with the Open Cloud Assets API. Returns (asset id, asset type).
 pub fn upload_asset(key: &str, creator: &Creator, file: &Path, rel: &str) -> CliResult<(u64, String)> {
     let (kind, mime) = type_for(rel).map_err(|e| CliError::new(UNSUPPORTED, e))?;
+    if fs::metadata(file)?.len() > 20 * 1024 * 1024 {
+        return Err(CliError::new(UNSUPPORTED, format!("{rel}: Roblox accepts files up to 20 MB")));
+    }
     let creator_json = match creator {
         Creator::User(id) => format!("{{\"userId\":{}}}", json_str(id)),
         Creator::Group(id) => format!("{{\"groupId\":{}}}", json_str(id)),
@@ -784,7 +797,7 @@ fn ask_for_files() -> CliResult<Vec<PathBuf>> {
 }
 
 /// Copy `from` into the ingredients folder and return its name there.
-fn import_file(root: &Path, from: &Path, to: Option<&str>, force: bool) -> CliResult<String> {
+pub fn import_file(root: &Path, from: &Path, to: Option<&str>, force: bool) -> CliResult<String> {
     if !from.is_file() {
         return Err(CliError::new(ARGS, format!("'{}' is not a file", from.display())));
     }

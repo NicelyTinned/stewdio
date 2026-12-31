@@ -9,6 +9,8 @@ use std::io;
 use crate::api::{self, Api, ApiProp};
 use crate::editor::{Editor, EditorEvent};
 use crate::editorcmd;
+use crate::form::{Form, Outcome};
+use crate::propform;
 use crate::error::*;
 use crate::model::*;
 use crate::project::Project;
@@ -16,6 +18,8 @@ use crate::runner::Console;
 use crate::tui::{self, st, Screen, Style, Term};
 use crate::{fsproj, ui, util};
 
+#[path = "explorer_tools.rs"]
+mod tools;
 #[path = "explorer_view.rs"]
 mod view;
 
@@ -83,6 +87,10 @@ fn find_path(roots: &[Instance], id: &str) -> Option<Vec<usize>> {
     }
 }
 
+pub(crate) fn has_id(roots: &[Instance], id: &str) -> bool {
+    find_path(roots, id).is_some()
+}
+
 fn collect_ids(inst: &Instance, out: &mut HashSet<String>) {
     out.insert(inst.id.clone());
     for c in &inst.children {
@@ -113,7 +121,7 @@ fn null_refs(inst: &mut Instance, dead: &HashSet<String>) {
     }
 }
 
-fn collect_map(inst: &Instance, next: &mut usize, map: &mut HashMap<String, String>) {
+pub(crate) fn collect_map(inst: &Instance, next: &mut usize, map: &mut HashMap<String, String>) {
     *next += 1;
     map.insert(inst.id.clone(), format!("instance-{:03}", *next));
     for c in &inst.children {
@@ -121,7 +129,7 @@ fn collect_map(inst: &Instance, next: &mut usize, map: &mut HashMap<String, Stri
     }
 }
 
-fn apply_map(inst: &mut Instance, map: &HashMap<String, String>) {
+pub(crate) fn apply_map(inst: &mut Instance, map: &HashMap<String, String>) {
     if let Some(n) = map.get(&inst.id) {
         inst.id = n.clone();
     }
@@ -139,7 +147,7 @@ fn apply_map(inst: &mut Instance, map: &HashMap<String, String>) {
     }
 }
 
-fn max_numeric_id(roots: &[Instance]) -> usize {
+pub(crate) fn max_numeric_id(roots: &[Instance]) -> usize {
     fn go(i: &Instance, m: &mut usize) {
         if let Some(n) = i.id.strip_prefix("instance-").and_then(|s| s.parse::<usize>().ok()) {
             *m = (*m).max(n);
@@ -202,13 +210,10 @@ struct Menu {
 
 enum Purpose {
     Rename(String),
-    EditProp(String, String),
-    NewProp(String, String),
     Insert(Option<String>),
     Add(String),
     Tags(String),
     Run,
-    AddPackage,
 }
 
 struct Input {
@@ -216,6 +221,12 @@ struct Input {
     buf: Vec<char>,
     cur: usize,
     purpose: Purpose,
+}
+
+enum FormFor {
+    /// Set a property of the instance with this id (the property as it was, and whether it is new).
+    Prop(String, Property, bool),
+    Tool(tools::Tool),
 }
 
 enum ConfirmKind {
@@ -239,8 +250,10 @@ enum Mode {
     Help,
     /// An open top bar menu: which one, and the highlighted entry.
     Bar(usize, usize),
-    /// A stewdio command running inside the TUI.
+    /// A stewdio command running in a popup window.
     Console(Box<Console>),
+    /// A popup form and what to do with its answers.
+    Form(Box<Form>, FormFor),
 }
 
 #[derive(Clone)]
@@ -290,20 +303,6 @@ fn display_value(api: Option<&Api>, class: &str, p: &Property) -> String {
         }
     }
     summarize(&p.value)
-}
-
-/// Text shown when editing a property (enum names instead of numbers when known).
-fn edit_initial(api: Option<&Api>, class: &str, p: &Property) -> Option<String> {
-    if let (Some(a), PropValue::Text(t)) = (api, &p.value) {
-        if p.ty == "token" {
-            if let Some(ap) = a.find_prop(class, api::dump_name(&p.name)) {
-                if let Some(label) = t.trim().parse::<i64>().ok().and_then(|n| a.enum_label(&ap.ty, n)) {
-                    return Some(label.to_string());
-                }
-            }
-        }
-    }
-    editable_text(&p.value)
 }
 
 fn prop_row(key: &str, val: String, kind: PKind, default: bool) -> PRow {
@@ -377,117 +376,6 @@ fn prop_rows(inst: &Instance, api: Option<&Api>) -> Vec<PRow> {
         }
     }
     rows
-}
-
-/// Enum names typed by the user ("Wood") become the numeric token Roblox stores.
-fn resolve_enum_text(api: Option<&Api>, class: &str, name: &str, text: &str) -> String {
-    if let Some(a) = api {
-        if let Some(ap) = a.find_prop(class, api::dump_name(name)) {
-            if ap.cat == "Enum" && text.trim().parse::<i64>().is_err() {
-                if let Some(v) = a.enum_value(&ap.ty, text.trim()) {
-                    return v.to_string();
-                }
-            }
-        }
-    }
-    text.to_string()
-}
-
-/// Create a property that was not set yet (starting from its default, or a neutral value) and apply `text`.
-fn create_prop(api: &Api, inst: &mut Instance, name: &str, text: &str, ids: &HashSet<String>) -> Result<(), String> {
-    let ap = api.find_prop(&inst.class, name).ok_or_else(|| "unknown property".to_string())?;
-    let (ty, value) = api::default_value(api, &inst.class, name, ap)
-        .or_else(|| api::zero_value(api, ap))
-        .ok_or_else(|| format!("{name} ({}) cannot be created here; edit Instance.data.hjson", ap.ty))?;
-    inst.properties.push(Property { name: name.to_string(), ty, value });
-    let text = resolve_enum_text(Some(api), &inst.class, name, text);
-    if let Err(e) = apply_prop_edit(inst, name, &text, ids) {
-        inst.properties.pop();
-        return Err(e);
-    }
-    // normalize aliases (Size -> size, Color -> Color3uint8, ...)
-    let mut tmp = inst.clone();
-    tmp.children.clear();
-    let fill = api::process(Some(api), std::slice::from_mut(&mut tmp), api::Mode::Normalize);
-    if let Some(e) = fill.errors.first() {
-        inst.properties.pop();
-        return Err(e.clone());
-    }
-    inst.properties = tmp.properties;
-    Ok(())
-}
-
-fn apply_prop_edit(inst: &mut Instance, name: &str, input: &str, ids: &HashSet<String>) -> Result<(), String> {
-    let p = inst
-        .properties
-        .iter_mut()
-        .find(|p| p.name == name)
-        .ok_or_else(|| "property not found".to_string())?;
-    let ty = p.ty.clone();
-    match &mut p.value {
-        PropValue::Text(t) => {
-            let v = input.trim();
-            match ty.as_str() {
-                "bool" => {
-                    if v != "true" && v != "false" {
-                        return Err("expected true or false".into());
-                    }
-                }
-                "int" | "int64" | "token" | "BrickColor" => {
-                    v.parse::<i64>().map_err(|_| "expected an integer".to_string())?;
-                }
-                "float" | "double" => {
-                    v.parse::<f64>().map_err(|_| "expected a number".to_string())?;
-                }
-                "Color3uint8" => {
-                    v.parse::<u32>().map_err(|_| "expected an unsigned integer".to_string())?;
-                }
-                "Ref" => {
-                    if v != "null" && !ids.contains(v) {
-                        return Err(format!("no instance with $id '{v}' (or use null)"));
-                    }
-                }
-                _ => {}
-            }
-            *t = if matches!(ty.as_str(), "string" | "ProtectedString" | "Content" | "BinaryString" | "NumberSequence" | "ColorSequence" | "NumberRange") {
-                input.to_string()
-            } else {
-                v.to_string()
-            };
-            Ok(())
-        }
-        PropValue::Fields(fields) => {
-            let mut parsed: Vec<(String, String)> = Vec::new();
-            for part in input.split_whitespace() {
-                let (k, v) = part.split_once('=').ok_or_else(|| format!("expected key=value, got '{part}'"))?;
-                parsed.push((k.to_string(), v.to_string()));
-            }
-            for (k, v) in parsed {
-                match fields.iter_mut().find(|(n, _)| n.as_str() == k) {
-                    Some((_, PropValue::Text(t))) => *t = v,
-                    Some(_) => return Err(format!("'{k}' is nested; edit Instance.data.hjson instead")),
-                    None => return Err(format!("unknown field '{k}'")),
-                }
-            }
-            Ok(())
-        }
-    }
-}
-
-fn editable_text(v: &PropValue) -> Option<String> {
-    match v {
-        PropValue::Text(t) => Some(t.clone()),
-        PropValue::Fields(f) => {
-            let mut parts = Vec::new();
-            for (k, x) in f {
-                match x {
-                    PropValue::Text(t) => parts.push(format!("{k}={t}")),
-                    PropValue::Fields(_) => return None,
-                }
-            }
-            Some(parts.join(" "))
-        }
-    }
 }
 
 struct App {
@@ -888,22 +776,6 @@ impl App {
         self.say(format!("{name} reset to its default"));
     }
 
-    fn begin_new_prop(&mut self, inst: &Instance, name: &str) {
-        let res: Result<String, String> = (|| {
-            let api = self.api.as_ref().ok_or("Roblox API data is not installed (run `stewdio api update`)")?;
-            let ap = api.find_prop(&inst.class, name).ok_or("unknown property")?;
-            let (ty, value) = api::default_value(api, &inst.class, name, ap)
-                .or_else(|| api::zero_value(api, ap))
-                .ok_or_else(|| format!("{name} ({}) cannot be created here; edit Instance.data.hjson", ap.ty))?;
-            let tmp = Property { name: name.to_string(), ty, value };
-            edit_initial(Some(api), &inst.class, &tmp).ok_or_else(|| "nested value; edit Instance.data.hjson".to_string())
-        })();
-        match res {
-            Ok(text) => self.prompt(&format!("Set {name}"), &text, Purpose::NewProp(inst.id.clone(), name.to_string())),
-            Err(e) => self.fail(e),
-        }
-    }
-
     /// Validate a class name (syntax + the API database when available).
     fn check_class(&mut self, class: &str) -> Option<String> {
         let class = class.trim().to_string();
@@ -1145,19 +1017,96 @@ impl App {
             PKind::Class | PKind::Id => self.fail("This field is read-only"),
             PKind::Tags => self.prompt("Tags (comma separated)", &inst.tags.join(", "), Purpose::Tags(inst.id.clone())),
             PKind::Source => self.open_editor(&inst.id),
-            PKind::Unset(name) => self.begin_new_prop(&inst, &name),
-            PKind::Prop(name) => {
-                let value = inst
-                    .properties
-                    .iter()
-                    .find(|p| p.name == name)
-                    .and_then(|p| edit_initial(self.api.as_ref(), &inst.class, p));
-                match value {
-                    Some(v) => self.prompt(&format!("Edit {name}"), &v, Purpose::EditProp(inst.id.clone(), name)),
-                    None => self.fail("Nested value; edit Instance.data.hjson to change it"),
+            PKind::Unset(name) => self.edit_property(&inst, &name, true),
+            PKind::Prop(name) => self.edit_property(&inst, &name, false),
+        }
+    }
+
+    fn form_ctx<'a>(&'a self, class: &'a str) -> propform::Ctx<'a> {
+        fn walk(list: &[Instance], parent: &str, out: &mut Vec<(String, String)>) {
+            for i in list {
+                let path = format!("{parent}{}", i.name);
+                out.push((i.id.clone(), format!("{path} ({}) [{}]", i.class, i.id)));
+                walk(&i.children, &format!("{path}/"), out);
+            }
+        }
+        let mut refs = Vec::new();
+        walk(&self.roots, "", &mut refs);
+        propform::Ctx { api: self.api.as_ref(), class, root: &self.project.root, refs }
+    }
+
+    fn edit_property(&mut self, inst: &Instance, name: &str, new: bool) {
+        let prop = if new {
+            self.api.as_ref().and_then(|api| {
+                let ap = api.find_prop(&inst.class, name)?;
+                let (ty, value) = propform::start_value(api, &inst.class, name, ap)?;
+                Some(Property { name: name.to_string(), ty, value })
+            })
+        } else {
+            inst.properties.iter().find(|p| p.name == name).cloned()
+        };
+        let Some(prop) = prop else {
+            return self.fail(format!("{name}: this type cannot be edited here"));
+        };
+        let form = propform::form_for(&prop, &self.form_ctx(&inst.class));
+        self.mode = Mode::Form(Box::new(form), FormFor::Prop(inst.id.clone(), prop, new));
+    }
+
+    /// Returns the message to keep the form open with when the input is not acceptable.
+    fn set_property(&mut self, form: &Form, id: &str, old: &Property, new: bool) -> Result<(), String> {
+        let path = find_path(&self.roots, id).ok_or("instance vanished")?;
+        let class = get(&self.roots, &path).map(|i| i.class.clone()).unwrap_or_default();
+        let value = propform::apply(old, form, &self.form_ctx(&class))?;
+        let before = self.roots.clone();
+        let api = self.api.as_ref();
+        let inst = get_mut(&mut self.roots, &path).ok_or("instance vanished")?;
+        let prop = Property { value, ..old.clone() };
+        match inst.properties.iter_mut().find(|p| p.name == old.name) {
+            Some(p) if !new => *p = prop,
+            _ => {
+                // normalize aliases (Size -> size, Color -> Color3uint8, ...)
+                let mut tmp = Instance::new(&inst.id, &class, &inst.name);
+                tmp.properties.push(prop);
+                let fill = api::process(api, std::slice::from_mut(&mut tmp), api::Mode::Normalize);
+                if let Some(e) = fill.errors.first() {
+                    return Err(e.clone());
+                }
+                inst.properties.retain(|p| tmp.properties.iter().all(|n| n.name != p.name));
+                inst.properties.extend(tmp.properties);
+            }
+        }
+        self.undo.push(before);
+        self.redo.clear();
+        self.dirty = true;
+        self.say(format!("{} updated", old.name));
+        Ok(())
+    }
+
+    fn finish_form(&mut self, mut form: Box<Form>, what: FormFor, outcome: Outcome) {
+        match outcome {
+            Outcome::Cancel => {}
+            Outcome::Stay => self.mode = Mode::Form(form, what),
+            Outcome::Submit => {
+                let result = match &what {
+                    FormFor::Prop(id, old, new) => self.set_property(&form, id, old, *new),
+                    FormFor::Tool(tool) => tool.args(&form).map(|args| self.request_tool(args)),
+                };
+                if let Err(e) = result {
+                    form.error = e;
+                    self.mode = Mode::Form(form, what);
                 }
             }
         }
+    }
+
+    fn open_tool(&mut self, tool: tools::Tool) {
+        let selected = self.rows.get(self.sel).map(|r| {
+            let names: Vec<&str> = (1..=r.path.len()).filter_map(|n| get(&self.roots, &r.path[..n])).map(|i| i.name.as_str()).collect();
+            names.join("/")
+        });
+        let mut form = tool.form(&self.project, &selected.unwrap_or_default());
+        form.open_picker_if_single();
+        self.mode = Mode::Form(Box::new(form), FormFor::Tool(tool));
     }
 
     fn submit_input(&mut self, purpose: Purpose, text: String) {
@@ -1181,57 +1130,9 @@ impl App {
                     self.say("Tags updated");
                 }
             }
-            Purpose::EditProp(id, name) => {
-                let ids = all_ids(&self.roots);
-                if let Some(path) = find_path(&self.roots, &id) {
-                    let before = self.roots.clone();
-                    let class = get(&self.roots, &path).map(|i| i.class.clone()).unwrap_or_default();
-                    let text = resolve_enum_text(self.api.as_ref(), &class, &name, &text);
-                    let result = match get_mut(&mut self.roots, &path) {
-                        Some(i) => apply_prop_edit(i, &name, &text, &ids),
-                        None => Err("instance vanished".to_string()),
-                    };
-                    match result {
-                        Ok(()) => {
-                            self.undo.push(before);
-                            self.dirty = true;
-                            self.say(format!("{name} updated"));
-                        }
-                        Err(e) => self.fail(format!("{name}: {e}")),
-                    }
-                }
-            }
-            Purpose::NewProp(id, name) => {
-                let ids = all_ids(&self.roots);
-                if let Some(path) = find_path(&self.roots, &id) {
-                    let before = self.roots.clone();
-                    let api = self.api.take();
-                    let result = match (&api, get_mut(&mut self.roots, &path)) {
-                        (Some(a), Some(i)) => create_prop(a, i, &name, &text, &ids),
-                        _ => Err("Roblox API data is not installed".to_string()),
-                    };
-                    self.api = api;
-                    match result {
-                        Ok(()) => {
-                            self.undo.push(before);
-                            self.dirty = true;
-                            self.say(format!("{name} set"));
-                        }
-                        Err(e) => self.fail(format!("{name}: {e}")),
-                    }
-                }
-            }
             Purpose::Insert(parent) => self.insert(parent, &text),
             Purpose::Add(id) => self.add_below(id, &text),
             Purpose::Run => self.request_tool(split_args(&text)),
-            Purpose::AddPackage => {
-                let typed = split_args(&text);
-                if !typed.is_empty() {
-                    let mut args = vec!["stewally".to_string(), "add".to_string()];
-                    args.extend(typed);
-                    self.request_tool(args);
-                }
-            }
         }
     }
 
@@ -1316,6 +1217,10 @@ impl App {
             Mode::Filter(back) => self.key_filter(back, k),
             Mode::Palette(q, sel) => return self.key_palette(q, sel, k),
             Mode::Help => {}
+            Mode::Form(mut f, what) => {
+                let outcome = f.key(k);
+                self.finish_form(f, what, outcome);
+            }
             Mode::Bar(menu, sel) => return self.key_bar(menu, sel, k),
             Mode::Console(mut c) => {
                 if c.on_key(k) {
@@ -1622,6 +1527,7 @@ impl App {
         match &mut self.mode {
             Mode::Editor(ed, _) => ed.on_paste(&s),
             Mode::Console(c) => c.on_paste(&s),
+            Mode::Form(f, _) => f.paste(&s),
             Mode::Filter(_) => {
                 let q = self.filter.clone().unwrap_or_default() + s.trim();
                 self.set_filter(q);

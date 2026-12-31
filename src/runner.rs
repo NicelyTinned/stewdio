@@ -223,37 +223,62 @@ impl Console {
         false
     }
 
-    pub fn on_mouse(&mut self, m: MouseEvent, h: usize) -> bool {
+    /// The popup window: (x, y, width, height).
+    fn window(sw: usize, sh: usize) -> (usize, usize, usize, usize) {
+        let w = sw.saturating_sub(4).min(90).max(20.min(sw));
+        let h = sh.saturating_sub(4).min(24).max(8.min(sh));
+        ((sw - w) / 2, (sh - h) / 2, w, h)
+    }
+
+    fn press(&mut self, c: char) {
+        self.input = c.to_string();
+        self.send();
+    }
+
+    pub fn on_mouse(&mut self, m: MouseEvent, sw: usize, sh: usize) -> bool {
+        let (wx, wy, _, wh) = Self::window(sw, sh);
+        let (x, y) = (m.column as usize, m.row as usize);
         match m.kind {
             MouseEventKind::ScrollUp => self.back += 3,
             MouseEventKind::ScrollDown => self.back = self.back.saturating_sub(3),
-            MouseEventKind::Down(MouseButton::Left) if m.row as usize + 1 == h && m.column < 12 => {
+            MouseEventKind::Down(MouseButton::Left) if y + 2 == wy + wh && x >= wx + 2 => {
+                let at = x - wx - 2;
                 if self.done.is_some() {
-                    return true;
+                    return at < 9;
+                } else if self.asks_yes_no() {
+                    match at {
+                        0..=6 => self.press('y'),
+                        8..=13 => self.press('n'),
+                        15..=22 => self.stop(),
+                        _ => {}
+                    }
+                } else if at < 8 {
+                    self.stop();
                 }
-                self.stop();
             }
             _ => {}
         }
         false
     }
 
+    /// A popup window over the explorer: status, output, any question, and buttons.
     pub fn draw(&mut self, scr: &mut Screen) {
-        let (w, h) = (scr.w, scr.h);
-        if w < 20 || h < 6 {
-            scr.text(0, 0, "Terminal too small", tui::NORMAL, w);
+        let (sw, sh) = (scr.w, scr.h);
+        if sw < 20 || sh < 8 {
+            scr.text(0, 0, "Terminal too small", tui::NORMAL, sw);
             return;
         }
-        scr.fill(0, 0, w, 1, tui::BAR);
-        let x = scr.text(0, 0, &format!(" stewdio {} ", self.args.join(" ")), tui::bold(tui::BOX_SEL), w);
+        let (wx, wy, w, h) = Self::window(sw, sh);
+        let title = format!("stewdio {}", self.args.join(" "));
+        let (ix, iy, iw, _) = scr.boxed(wx, wy, w, h, &title, tui::BOX);
         let (label, color) = match self.done {
-            None => (" running…", 221),
-            Some(true) => (" ✓ finished", 114),
-            Some(false) => (" ✗ failed", 203),
+            None => ("● Running…", 221),
+            Some(true) => ("✓ Finished", 114),
+            Some(false) => ("✗ Failed", 203),
         };
-        scr.text(x, 0, label, st(Color::AnsiValue(color), tui::BAR.bg), w.saturating_sub(x));
+        scr.text(ix + 1, iy, label, tui::bold(st(Color::AnsiValue(color), tui::BOX.bg)), iw);
 
-        let width = w - 2;
+        let width = iw.saturating_sub(2).max(1);
         let mut rows: Vec<String> = Vec::new();
         let tail = clean(&self.partial);
         for line in self.lines.iter().chain(std::iter::once(&tail)) {
@@ -268,31 +293,36 @@ impl Console {
         if tail.is_empty() {
             rows.pop();
         }
-        let view = h - 3;
+        // status, gap, output, gap, input, buttons
+        let view = h.saturating_sub(7);
         self.page = view;
         self.back = self.back.min(rows.len().saturating_sub(view));
         let top = rows.len().saturating_sub(view + self.back);
         for (i, row) in rows.iter().skip(top).take(view).enumerate() {
-            scr.text(1, 1 + i, row, tui::NORMAL, width);
+            scr.text(ix + 1, iy + 2 + i, row, tui::BOX, width);
         }
 
-        if self.done.is_none() {
+        let asking = self.done.is_none() && self.asks_yes_no();
+        if self.done.is_none() && !asking {
             let shown = if self.secret() { "*".repeat(self.input.chars().count()) } else { self.input.clone() };
-            let skip = shown.chars().count().saturating_sub(w - 5);
+            let skip = shown.chars().count().saturating_sub(width.saturating_sub(4));
             let visible: String = shown.chars().skip(skip).collect();
-            scr.fill(0, h - 2, w, 1, tui::BOX);
-            let used = scr.text(0, h - 2, &format!(" > {visible}"), tui::BOX, w - 1);
-            scr.put(used, h - 2, ' ', tui::BOX_SEL);
+            let field = st(Color::AnsiValue(255), Color::AnsiValue(238));
+            scr.fill(ix + 1, wy + h - 3, width, 1, field);
+            let used = scr.text(ix + 1, wy + h - 3, &format!(" > {visible}"), field, width.saturating_sub(1));
+            scr.put(ix + 1 + used, wy + h - 3, ' ', tui::BOX_SEL);
         }
-        scr.fill(0, h - 1, w, 1, tui::BAR);
-        let help = if self.done.is_some() {
-            " [ Close ]  Enter or Esc closes · ↑↓ scroll"
-        } else if self.asks_yes_no() {
-            " [ Stop ]   press y or n · Ctrl+C stops"
+        let y = wy + h - 2;
+        let other = st(Color::AnsiValue(252), Color::AnsiValue(238));
+        if self.done.is_some() {
+            scr.text(wx + 2, y, "  Close  ", tui::BOX_SEL, 9);
+        } else if asking {
+            scr.text(wx + 2, y, "  Yes  ", tui::BOX_SEL, 7);
+            scr.text(wx + 10, y, "  No  ", other, 6);
+            scr.text(wx + 17, y, "  Stop  ", other, 8);
         } else {
-            " [ Stop ]   Enter sends input · Ctrl+C stops"
-        };
-        scr.text(0, h - 1, help, tui::BAR, w);
+            scr.text(wx + 2, y, "  Stop  ", other, 8);
+        }
     }
 }
 

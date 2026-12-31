@@ -508,6 +508,23 @@ fn decode_values(
             }
             same("SharedString", out)
         }
+        0x20 => {
+            let mut out = Vec::new();
+            let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+            for _ in 0..n {
+                let family = text(c.str_bytes()?);
+                let weight = c.i16()? as u16;
+                let style = c.u8()?;
+                let cached = text(c.str_bytes()?);
+                out.push(fl(vec![
+                    ("Family", fl(vec![("url", tx(family))])),
+                    ("Weight", tx(weight.to_string())),
+                    ("Style", tx(if style == 1 { "Italic" } else { "Normal" })),
+                    ("CachedFaceId", fl(vec![("url", tx(cached))])),
+                ]));
+            }
+            same("Font", out)
+        }
         _ => None,
     })
 }
@@ -1219,6 +1236,17 @@ fn encode_values(
             put_i64s(&mut b, &v);
             0x1B
         }
+        "Font" => {
+            for v in vals {
+                let url = |k: &str| fd(v, k).and_then(|x| fx(x, "url")).unwrap_or("");
+                put_str(&mut b, url("Family").as_bytes());
+                let w: u16 = fx(v, "Weight")?.trim().parse().map_err(|_| "invalid Font weight".to_string())?;
+                b.extend_from_slice(&w.to_le_bytes());
+                b.push(u8::from(fx(v, "Style")?.trim() == "Italic"));
+                put_str(&mut b, url("CachedFaceId").as_bytes());
+            }
+            0x20
+        }
         "SharedString" => {
             let mut idx = Vec::with_capacity(n);
             for t in texts(vals)? {
@@ -1396,6 +1424,17 @@ pub fn encode(roots: &[Instance], service_roots: bool, comp: Compression) -> Res
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fonts_round_trip() {
+        let url = |u: &str| super::fl(vec![("url", super::tx(u))]);
+        let font = super::fl(vec![("Family", url("rbxasset://f.json")), ("Weight", super::tx("700")), ("Style", super::tx("Italic")), ("CachedFaceId", url(""))]);
+        let mut label = crate::model::Instance::new("a", "TextLabel", "L");
+        label.properties.push(crate::model::Property { name: "FontFace".into(), ty: "Font".into(), value: font.clone() });
+        let data = super::encode(&[label], false, super::Compression::Auto).unwrap().bytes;
+        let back = super::decode(&data).unwrap();
+        assert_eq!(format!("{:?}", back.roots[0].properties[0].value), format!("{font:?}"));
+    }
+
     use super::*;
     use crate::rbxlx;
 

@@ -1,5 +1,6 @@
 //! Explorer rendering, layout, mouse, live filter and command palette.
 use super::*;
+use super::tools::Tool;
 use crate::luau::{self, Carry};
 
 /// A screen rectangle, including its border.
@@ -112,8 +113,7 @@ pub enum Cmd {
     Menu,
     /// Ask for any stewdio command line.
     Prompt,
-    AddPackage,
-    Run(&'static [&'static str]),
+    Tool(Tool),
 }
 
 const COMMANDS: &[(&str, &str, Cmd)] = &[
@@ -136,7 +136,9 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("Keyboard help", "?", Cmd::Help),
     ("Open menu bar", "m", Cmd::Menu),
     ("Run a stewdio command", "", Cmd::Prompt),
-    ("Add package", "", Cmd::AddPackage),
+    ("Add package", "", Cmd::Tool(Tool::AddPackage)),
+    ("Import model (.rbxm / 3D)", "", Cmd::Tool(Tool::ImportModel)),
+    ("Add ingredient from file", "", Cmd::Tool(Tool::AddIngredient)),
     ("Quit", "q", Cmd::Quit),
 ];
 
@@ -151,7 +153,7 @@ const BAR_MENUS: &[(&str, &[Entry])] = &[
     ("File", &[
         ("Save", "Ctrl+S", Cmd::Save),
         ("Reload from disk", "F5", Cmd::Reload),
-        ("Project settings", "", Cmd::Run(&["settings"])),
+        ("Project settings", "", Cmd::Tool(Tool::Settings)),
         ("Quit", "q", Cmd::Quit),
     ]),
     ("Edit", &[
@@ -175,23 +177,25 @@ const BAR_MENUS: &[(&str, &[Entry])] = &[
         ("Command palette", "Ctrl+K", Cmd::Palette),
     ]),
     ("Project", &[
-        ("Compile", "", Cmd::Run(&["compile"])),
-        ("Validate", "", Cmd::Run(&["validate"])),
-        ("Open in Studio", "", Cmd::Run(&["open"])),
-        ("Upload (save only)", "", Cmd::Run(&["upload"])),
-        ("Upload and publish", "", Cmd::Run(&["upload", "--publish"])),
-        ("Pull from Roblox", "", Cmd::Run(&["pull"])),
-        ("Diff with live place", "", Cmd::Run(&["diff"])),
-        ("Project info", "", Cmd::Run(&["info"])),
+        ("Compile", "", Cmd::Tool(Tool::Compile)),
+        ("Validate", "", Cmd::Tool(Tool::Validate)),
+        ("Open in Studio", "", Cmd::Tool(Tool::Open)),
+        ("Upload (save only)", "", Cmd::Tool(Tool::Upload)),
+        ("Upload and publish", "", Cmd::Tool(Tool::Publish)),
+        ("Pull from Roblox", "", Cmd::Tool(Tool::Pull)),
+        ("Diff with live place", "", Cmd::Tool(Tool::Diff)),
+        ("Project info", "", Cmd::Tool(Tool::Info)),
     ]),
     ("Tools", &[
         ("Run command…", "", Cmd::Prompt),
-        ("Add package…", "", Cmd::AddPackage),
-        ("Install packages", "", Cmd::Run(&["stewally", "install"])),
-        ("Update packages", "", Cmd::Run(&["stewally", "update"])),
-        ("Update API data", "", Cmd::Run(&["api", "update"])),
-        ("Log in (API key)", "", Cmd::Run(&["auth", "login"])),
-        ("Doctor", "", Cmd::Run(&["doctor"])),
+        ("Add package…", "", Cmd::Tool(Tool::AddPackage)),
+        ("Import model…", "", Cmd::Tool(Tool::ImportModel)),
+        ("Add ingredient…", "", Cmd::Tool(Tool::AddIngredient)),
+        ("Install packages", "", Cmd::Tool(Tool::Install)),
+        ("Update packages", "", Cmd::Tool(Tool::Update)),
+        ("Update API data", "", Cmd::Tool(Tool::ApiUpdate)),
+        ("Log in (API key)", "", Cmd::Tool(Tool::Login)),
+        ("Doctor", "", Cmd::Tool(Tool::Doctor)),
     ]),
     ("Help", &[("Keyboard help", "?", Cmd::Help)]),
 ];
@@ -236,6 +240,7 @@ const HELP: &[(&str, &str)] = &[
     ("c x Ctrl+P", "copy, cut, paste"),
     ("d  Ctrl+D", "delete, duplicate"),
     ("Ctrl+Z  Ctrl+Y", "undo, redo"),
+    ("in popups", "Tab moves, Ctrl+S accepts, Esc cancels"),
     ("Ctrl+S  F5", "save, reload from disk"),
     ("q", "quit"),
 ];
@@ -369,8 +374,7 @@ impl App {
             Cmd::Palette => self.mode = Mode::Palette(String::new(), 0),
             Cmd::Menu => self.mode = Mode::Bar(0, 0),
             Cmd::Prompt => self.prompt("Run: stewdio …", "", Purpose::Run),
-            Cmd::AddPackage => self.prompt("Add: scope/name [--server|--dev]", "", Purpose::AddPackage),
-            Cmd::Run(args) => self.request_tool(args.iter().map(|a| a.to_string()).collect()),
+            Cmd::Tool(t) => self.open_tool(t),
         }
         false
     }
@@ -507,7 +511,7 @@ impl App {
         }
         if matches!(self.mode, Mode::Console(_)) {
             if let Mode::Console(mut c) = std::mem::replace(&mut self.mode, Mode::Normal) {
-                if c.on_mouse(m, h) {
+                if c.on_mouse(m, w, h) {
                     self.close_console(c);
                 } else {
                     self.mode = Mode::Console(c);
@@ -515,7 +519,25 @@ impl App {
             }
             return;
         }
+        if matches!(self.mode, Mode::Form(..)) {
+            if let Mode::Form(mut f, what) = std::mem::replace(&mut self.mode, Mode::Normal) {
+                let outcome = f.mouse(m, w, h);
+                self.finish_form(f, what, outcome);
+            }
+            return;
+        }
         let (x, y) = (m.column as usize, m.row as usize);
+        if let (Mode::Confirm(..), MouseEventKind::Down(MouseButton::Left)) = (&self.mode, m.kind) {
+            // the Yes / No buttons
+            let (bx, by, _, _) = popup_geom(w, h, 72, 6);
+            if y == by + 4 && x >= bx + 2 && x < bx + 25 {
+                let key = if x < bx + 14 { 'y' } else { 'n' };
+                if self.on_key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE)) {
+                    self.quit = true;
+                }
+            }
+            return;
+        }
         let left = matches!(m.kind, MouseEventKind::Down(MouseButton::Left));
         let right = matches!(m.kind, MouseEventKind::Down(MouseButton::Right));
         let wheel: isize = match m.kind {
@@ -752,10 +774,6 @@ impl App {
             ed.draw(scr);
             return;
         }
-        if let Mode::Console(c) = &mut self.mode {
-            c.draw(scr);
-            return;
-        }
         let (w, h) = (scr.w, scr.h);
         if w < 40 || h < 12 {
             scr.text(0, 0, "Terminal too small (need 40x12)", tui::NORMAL, w);
@@ -856,6 +874,7 @@ impl App {
                     scr.text(ix + 1, iy + 2, "No such command", tui::BOX, iw.saturating_sub(2));
                 }
             }
+            Mode::Form(f, _) => f.draw(scr),
             Mode::Help => {
                 let (ix, iy, iw) = popup(scr, 62, HELP.len() + 2, "Keys · any key closes", tui::BOX);
                 for (i, (k, what)) in HELP.iter().enumerate().take(h.saturating_sub(4)) {
@@ -874,9 +893,13 @@ impl App {
                 for (n, line) in wrap(msg, room).iter().take(2).enumerate() {
                     scr.text(ix + 1, iy + n, line, tui::ERR, room);
                 }
-                scr.text(ix + 1, iy + 3, "y yes · n no · Esc cancel", tui::bold(tui::ERR), room);
+                scr.text(ix + 1, iy + 3, "  Yes (y)  ", tui::BOX_SEL, room);
+                scr.text(ix + 14, iy + 3, "  No (n)  ", tui::BOX, room.saturating_sub(13));
             }
             _ => {}
+        }
+        if let Mode::Console(c) = &mut self.mode {
+            c.draw(scr);
         }
     }
 }
