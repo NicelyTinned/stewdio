@@ -1,6 +1,82 @@
-# Stewdio v0.12
+# Stewdio v0.13
 
 A standalone Roblox place file toolkit: **decompile → edit → compile → upload**, no Roblox Studio required.
+
+## Universes (new in 0.13)
+
+```
+My Game/
+  Project.toml            universe settings and the list of places
+  StewdioPackages/
+    Shared/               -> ReplicatedStorage/StewdioPackages in every place
+    Server/               -> ServerScriptService/StewdioPackages in every place
+  ingredients/            shared by all places
+  My Game/                the start place (named like the universe)
+  Lobby/
+```
+
+```toml
+[universe]
+name = "My Game"
+start = "My Game"
+universe_id = 123
+
+[places."My Game"]
+place_id = 456
+
+[places.Lobby]
+place_id = 789
+
+# optional: StarterPlayer values applied to every place at compile time
+[character]
+CharacterWalkSpeed = 20
+
+# optional: universe avatar settings, sent with `universe avatar apply`
+[avatar]
+type = "r15"              # r6 | r15 | choice
+[avatar.min_scales]
+height = 0.9              # height width head depth proportion body_type
+```
+
+### Migrating an old project
+
+```
+cd "My Game"
+stewdio migrate --dry-run     # show the moves and the new Project.toml
+stewdio migrate               # then do it
+```
+
+Instance folders, Wally files, `build/` and `.stewdio/` move into `My Game/My Game/`. Your old `Project.toml` is kept in `My Game/My Game/.stewdio/`. Commit first.
+
+### Commands
+
+```
+stewdio universe new "My Game" --place Lobby
+stewdio universe add-place Arena --id 1011
+stewdio universe package Util            # --server for server-only
+stewdio universe list
+stewdio universe push [--publish]        # compile and upload every place from its folder
+stewdio universe sync [--publish]        # update only StewdioPackages in the places on Roblox
+stewdio universe avatar set type r15
+stewdio universe avatar apply
+stewdio --in Lobby compile               # any command, for a chosen place
+```
+
+Commands act on the place folder you are in, or the start place at the universe root.
+
+### Package syncing
+
+`stewdio push` from a place uploads it, and if the packages changed, offers to update the other places (`--sync` does it without asking, `--no-sync` skips; `--force` alone skips). Syncing downloads each place, replaces only the `StewdioPackages` folders and uploads it again, so Studio work elsewhere in that place is kept.
+
+- Close or reload those places in Studio first, or an open session may overwrite the sync.
+- `--publish` publishes that place's latest saved version, including unpublished Studio work.
+- A place whose file cannot be rewritten without loss is refused (`universe sync --allow-lossy` overrides). The pre-sync copy is kept for `stewdio --in <place> revert`.
+- `pull` never overwrites your local packages.
+- `universe push`, unlike `sync`, replaces each place with its local folder.
+
+### Avatar settings and your cookie
+
+Roblox only offers these through a cookie-authenticated legacy API, not API keys. `avatar apply` and `avatar show --remote` read `STEWDIO_ROBLOSECURITY`. That cookie grants full access to your account: never commit or share it. Stewdio does not store it.
 
 ## Commands
 
@@ -291,7 +367,7 @@ Open Cloud cannot list or roll back server-side place versions, so `revert` uses
 
 ## Known limitations
 
-- Binary-format property types not interpreted (Font, UniqueId, OptionalCFrame, SecurityCapabilities) are skipped with a warning.
+- UniqueId, SecurityCapabilities and new-style Content values are kept when `universe sync` rewrites a place, but are not stored in project files. Content that references objects, and unknown types, are skipped with a warning.
 - Binary strings are typed by property name; SharedString keys use a Stewdio hash instead of MD5.
 - Attributes are kept as a raw `AttributesSerialize` BinaryString.
 - The script editor has no text selection or LSP (highlighting + block diagnostics only).

@@ -244,7 +244,22 @@ pub fn load(root: &Path, model: bool) -> Loaded {
             }
         }
     }
-    Loaded { roots, diags: l.diags, ignored: l.ignored }
+    let mut diags = l.diags;
+    if let Some(u) = crate::universe::universe_of(root) {
+        crate::universe::mount(&u, &mut roots, &mut diags);
+    }
+    Loaded { roots, diags, ignored: l.ignored }
+}
+
+/// Load one folder of instances that lives outside a project tree (universe packages).
+pub fn load_folder(dir: &Path, rel: &str, diags: &mut Vec<Diag>) -> Option<Instance> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let mut l = Loader { ignore: IgnoreSet::load(dir), diags: Vec::new(), ignored: 0 };
+    let inst = l.load_dir(dir, rel, false);
+    diags.append(&mut l.diags);
+    inst
 }
 
 fn init_kind(name: &str) -> Option<&'static str> {
@@ -545,6 +560,10 @@ pub fn save_project(root: &Path, model: bool, roots: &[Instance]) -> io::Result<
     // package folders are saved at the project root, not inside their services
     let mut roots = roots.to_vec();
     let mut packages = Vec::new();
+    if let Some(u) = crate::universe::universe_of(root) {
+        let taken = crate::universe::take(&mut roots);
+        crate::universe::save_back(&u, taken)?;
+    }
     for (disk, parts) in package_mounts(root, model) {
         if ignore.is_ignored(disk, true) || roots.iter().any(|r| r.name == disk) {
             continue;

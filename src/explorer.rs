@@ -899,6 +899,7 @@ impl App {
             })
             .map(|e| e.path())
             .collect();
+        dirs.extend(self.project.universe.as_ref().map(|u| u.join(crate::universe::PACKAGES)));
         dirs.sort();
         crate::serve::fingerprint(&dirs)
     }

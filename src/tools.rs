@@ -186,19 +186,25 @@ pub fn watch(a: WatchArgs) -> CliResult<()> {
     if let Err(e) = commands::build(&project, &args) {
         ui::error(&e.message);
     }
-    let mut last = {
+    let snapshot = |project: &Project| {
         let ig = IgnoreSet::load(&project.root);
-        stamp(&project.root, &ig, &project.settings().output_dir)
+        let mut s = stamp(&project.root, &ig, &project.settings().output_dir);
+        if let Some(u) = &project.universe {
+            let dir = u.join(crate::universe::PACKAGES);
+            let p = stamp(&dir, &IgnoreSet::load(&dir), "");
+            s = (s.0.max(p.0), s.1 + p.1);
+        }
+        s
     };
+    let mut last = snapshot(&project);
     loop {
         std::thread::sleep(Duration::from_millis(500));
-        let ig = IgnoreSet::load(&project.root);
-        let now = stamp(&project.root, &ig, &project.settings().output_dir);
+        let now = snapshot(&project);
         if now == last {
             continue;
         }
         std::thread::sleep(Duration::from_millis(300)); // let editors finish writing
-        last = stamp(&project.root, &ig, &project.settings().output_dir);
+        last = snapshot(&project);
         println!();
         ui::step("Change detected, rebuilding...");
         match Project::load(&project.root) {

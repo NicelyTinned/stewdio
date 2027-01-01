@@ -228,6 +228,41 @@ fn string_prop(pname: &str, b: &[u8]) -> (String, PropValue) {
 }
 
 /// Returns Ok(None) for property types this version cannot interpret.
+fn decode_cframes(c: &mut Cur, n: usize) -> Result<Vec<PropValue>, String> {
+            let mut rots: Vec<[f32; 9]> = Vec::new();
+            for _ in 0..n {
+                let id = c.u8()?;
+                let mut m = [0f32; 9];
+                if id == 0 {
+                    for k in 0..9 {
+                        m[k] = c.f32()?;
+                    }
+                } else {
+                    match ROTATIONS.iter().find(|(i, _)| *i == id) {
+                        Some((_, r)) => {
+                            for k in 0..9 {
+                                m[k] = r[k] as f32;
+                            }
+                        }
+                        None => return Err(format!("unknown CFrame rotation id 0x{id:02X}")),
+                    }
+                }
+                rots.push(m);
+            }
+            let x = c.f32s(n)?;
+            let y = c.f32s(n)?;
+            let z = c.f32s(n)?;
+            Ok((0..n)
+                    .map(|i| {
+                        let mut f = vec![("X", tx(ft(x[i]))), ("Y", tx(ft(y[i]))), ("Z", tx(ft(z[i])))];
+                        for k in 0..9 {
+                            f.push((R_KEYS[k], tx(ft(rots[i][k]))));
+                        }
+                        fl(f)
+                    })
+                    .collect())
+}
+
 fn decode_values(
     c: &mut Cur,
     tid: u8,
@@ -343,43 +378,7 @@ fn decode_values(
                     .collect(),
             )
         }
-        0x10 => {
-            let mut rots: Vec<[f32; 9]> = Vec::new();
-            for _ in 0..n {
-                let id = c.u8()?;
-                let mut m = [0f32; 9];
-                if id == 0 {
-                    for k in 0..9 {
-                        m[k] = c.f32()?;
-                    }
-                } else {
-                    match ROTATIONS.iter().find(|(i, _)| *i == id) {
-                        Some((_, r)) => {
-                            for k in 0..9 {
-                                m[k] = r[k] as f32;
-                            }
-                        }
-                        None => return Err(format!("unknown CFrame rotation id 0x{id:02X}")),
-                    }
-                }
-                rots.push(m);
-            }
-            let x = c.f32s(n)?;
-            let y = c.f32s(n)?;
-            let z = c.f32s(n)?;
-            same(
-                "CoordinateFrame",
-                (0..n)
-                    .map(|i| {
-                        let mut f = vec![("X", tx(ft(x[i]))), ("Y", tx(ft(y[i]))), ("Z", tx(ft(z[i])))];
-                        for k in 0..9 {
-                            f.push((R_KEYS[k], tx(ft(rots[i][k]))));
-                        }
-                        fl(f)
-                    })
-                    .collect(),
-            )
-        }
+        0x10 => same("CoordinateFrame", decode_cframes(c, n)?),
         0x12 => {
             let v = c.u32s(n)?;
             same("token", v.iter().map(|x| tx(x.to_string())).collect())
@@ -524,6 +523,51 @@ fn decode_values(
                 ]));
             }
             same("Font", out)
+        }
+        0x1E => {
+            if c.u8()? != 0x10 {
+                return Err("unsupported optional value type".to_string());
+            }
+            let frames = decode_cframes(c, n)?;
+            if c.u8()? != 0x02 {
+                return Err("malformed optional value".to_string());
+            }
+            let has = c.take(n)?;
+            same(
+                "OptionalCoordinateFrame",
+                frames.into_iter().zip(has).map(|(f, h)| if *h != 0 { fl(vec![("CFrame", f)]) } else { tx("") }).collect(),
+            )
+        }
+        // UniqueId (16 bytes) and SecurityCapabilities (8 bytes): carried through untouched
+        0x1F | 0x21 => {
+            let w = if tid == 0x1F { 16 } else { 8 };
+            let total = n.checked_mul(w).ok_or("count overflow")?;
+            let raw = c.take(total)?;
+            same(
+                if tid == 0x1F { "Opaque:1F" } else { "Opaque:21" },
+                (0..n).map(|i| tx((0..w).map(|lane| format!("{:02x}", raw[lane * n + i])).collect::<String>())).collect(),
+            )
+        }
+        // Content: only the "none" and "uri" sources; object references are reported as unsupported
+        0x22 => {
+            let kinds = c.i32s(n)?;
+            let count = c.u32()? as usize;
+            let mut uris = Vec::new();
+            for _ in 0..count {
+                uris.push(String::from_utf8_lossy(c.str_bytes()?).into_owned());
+            }
+            if c.u32()? != 0 || c.u32()? != 0 || kinds.iter().any(|k| *k != 0 && *k != 1) {
+                return Ok(None);
+            }
+            let mut uris = uris.into_iter();
+            let mut out = Vec::new();
+            for k in kinds {
+                out.push(match k {
+                    1 => tx(format!("uri:{}", uris.next().ok_or("missing content uri")?)),
+                    _ => tx("none"),
+                });
+            }
+            same("Opaque:22", out)
         }
         _ => None,
     })
@@ -672,7 +716,26 @@ pub fn describe(data: &[u8]) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
+/// Decode for editing: values that only survive a binary rewrite (UniqueId, SecurityCapabilities,
+/// new-style Content) are left out, so they never end up in project files.
 pub fn decode(data: &[u8]) -> Result<Decoded, String> {
+    let mut d = decode_preserving(data)?;
+    let content = d.roots.iter_mut().map(strip_opaque).sum::<usize>();
+    if content > 0 {
+        d.warnings.push(format!("{content} Content value(s) are not stored in projects and were skipped"));
+    }
+    Ok(d)
+}
+
+/// Returns how many Content values were removed (the only kind worth a warning).
+fn strip_opaque(i: &mut Instance) -> usize {
+    let content = i.properties.iter().filter(|p| p.ty == "Opaque:22").count();
+    i.properties.retain(|p| !p.ty.starts_with("Opaque:"));
+    content + i.children.iter_mut().map(strip_opaque).sum::<usize>()
+}
+
+/// Decode keeping every value this codec can write back, for rewriting a live place.
+pub fn decode_preserving(data: &[u8]) -> Result<Decoded, String> {
     if data.len() < 32 || &data[..MAGIC.len()] != MAGIC {
         return Err("Not a Roblox binary place file (bad header)".to_string());
     }
@@ -1138,6 +1201,51 @@ fn encode_values(
             put_f32s(&mut b, &cf(vals, "Z")?);
             0x10
         }
+        "OptionalCoordinateFrame" => {
+            let identity = fl(["X", "Y", "Z"]
+                .into_iter()
+                .map(|k| (k, tx("0")))
+                .chain(R_KEYS.iter().enumerate().map(|(i, k)| (*k, tx(if i % 4 == 0 { "1" } else { "0" }))))
+                .collect());
+            let inner: Vec<&PropValue> = vals.iter().map(|v| fd(v, "CFrame").unwrap_or(&identity)).collect();
+            b.push(0x10);
+            match encode_values("CoordinateFrame", &inner, ids, sstr)? {
+                Some((_, data)) => b.extend(data),
+                None => return Ok(None),
+            }
+            b.push(0x02);
+            b.extend(vals.iter().map(|v| fd(v, "CFrame").is_ok() as u8));
+            0x1E
+        }
+        "Opaque:1F" | "Opaque:21" => {
+            let (tid, w) = if ty == "Opaque:1F" { (0x1F, 16) } else { (0x21, 8) };
+            let rows = texts(vals)?
+                .into_iter()
+                .map(|t| {
+                    (0..w)
+                        .map(|k| t.get(2 * k..2 * k + 2).and_then(|h| u8::from_str_radix(h, 16).ok()))
+                        .collect::<Option<Vec<u8>>>()
+                        .ok_or_else(|| "invalid opaque value".to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            for lane in 0..w {
+                b.extend(rows.iter().map(|r| r[lane]));
+            }
+            tid
+        }
+        "Opaque:22" => {
+            let t = texts(vals)?;
+            let kinds: Vec<i32> = t.iter().map(|x| x.starts_with("uri:") as i32).collect();
+            put_i32s(&mut b, &kinds);
+            let uris: Vec<&str> = t.iter().filter_map(|x| x.strip_prefix("uri:")).collect();
+            put_u32(&mut b, uris.len() as u32);
+            for u in uris {
+                put_str(&mut b, u.as_bytes());
+            }
+            put_u32(&mut b, 0);
+            put_u32(&mut b, 0);
+            0x22
+        }
         "token" => {
             let v: Result<Vec<u32>, String> = texts(vals)?.into_iter().map(pu).collect();
             put_u32s(&mut b, &v?);
@@ -1424,6 +1532,28 @@ pub fn encode(roots: &[Instance], service_roots: bool, comp: Compression) -> Res
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pivots_ids_and_content_survive_a_rewrite() {
+        let mut m = Instance::new("a", "Model", "M");
+        let frame = fl(["X", "Y", "Z"].into_iter().chain(R_KEYS).map(|k| (k, tx("2"))).collect());
+        let prop = |name: &str, ty: &str, value| Property { name: name.into(), ty: ty.into(), value };
+        m.properties.push(prop("WorldPivotData", "OptionalCoordinateFrame", fl(vec![("CFrame", frame)])));
+        m.properties.push(prop("UniqueId", "Opaque:1F", tx("000102030405060708090a0b0c0d0e0f")));
+        m.properties.push(prop("Capabilities", "Opaque:21", tx("0001020304050607")));
+        m.properties.push(prop("Mesh", "Opaque:22", tx("uri:rbxassetid://1")));
+        let mut other = m.clone();
+        other.id = "b".into();
+        other.properties[0].value = tx("");
+        other.properties[1].value = tx("ffeeddccbbaa99887766554433221100");
+        let bytes = encode(&[m, other], false, Compression::parse("automatic")).unwrap().bytes;
+        let kept = decode_preserving(&bytes).unwrap();
+        assert!(kept.warnings.is_empty(), "{:?}", kept.warnings);
+        assert_eq!(encode(&kept.roots, false, Compression::parse("automatic")).unwrap().bytes, bytes);
+        let edit = decode(&bytes).unwrap();
+        assert_eq!(edit.roots[0].properties.len(), 1);
+        assert_eq!(edit.roots[0].properties[0].ty, "OptionalCoordinateFrame");
+    }
+
     #[test]
     fn fonts_round_trip() {
         let url = |u: &str| super::fl(vec![("url", super::tx(u))]);

@@ -79,7 +79,7 @@ fn baseplate_props() -> Vec<Property> {
     ]
 }
 
-fn default_tree(baseplate: bool) -> Vec<Instance> {
+pub fn default_tree(baseplate: bool) -> Vec<Instance> {
     let mut n = 0usize;
     let mut mk = |class: &str| -> Instance {
         n += 1;
@@ -347,6 +347,11 @@ pub fn build(project: &Project, a: &CompileArgs) -> CliResult<BuildResult> {
         }
     }
     let mut roots = loaded.roots.clone();
+    if let Some(u) = &project.universe {
+        if let Some(file) = crate::universe::read(u)? {
+            crate::universe::apply_character(&file.character, &mut roots);
+        }
+    }
     let fill = api::process(database.as_ref(), &mut roots, mode);
     errors.extend(fill.errors);
     warnings.extend(fill.warnings);

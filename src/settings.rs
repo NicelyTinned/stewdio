@@ -64,16 +64,34 @@ fn spec(key: &str) -> CliResult<&'static (&'static str, &'static str)> {
 }
 
 fn read_doc(project: &Project) -> CliResult<(String, DocumentMut)> {
-    let text = fs::read_to_string(project.root.join("Project.toml"))?;
+    let text = fs::read_to_string(project.toml_path())?;
     let doc: DocumentMut = text
         .parse()
         .map_err(|e| CliError::new(PROJECT, format!("Invalid Project.toml: {e}")))?;
     Ok((text, doc))
 }
 
-fn show(doc: &DocumentMut, key: &str) -> Option<String> {
-    let (sec, name) = key.split_once('.')?;
-    let item = doc.get(sec)?.get(name)?;
+/// Where a setting lives: in a universe some keys belong to the universe or to one place.
+fn locate(project: &Project, key: &str) -> CliResult<Vec<String>> {
+    let parts: Vec<&str> = key.split('.').collect();
+    let path: Vec<&str> = match (&project.universe, key) {
+        (None, _) => parts,
+        (Some(_), "roblox.place_id") => vec!["places", &project.file.project.name, "place_id"],
+        (Some(_), "compiler.output") => vec!["places", &project.file.project.name, "output"],
+        (Some(_), "roblox.universe_id") => vec!["universe", "universe_id"],
+        (Some(_), "project.name" | "project.version" | "project.type") => {
+            return Err(CliError::new(ARGS, format!("{key} does not apply to a universe (edit Project.toml)")));
+        }
+        _ => parts,
+    };
+    Ok(path.into_iter().map(str::to_string).collect())
+}
+
+fn show(project: &Project, doc: &DocumentMut, key: &str) -> Option<String> {
+    let mut item = doc.as_item();
+    for part in locate(project, key).ok()? {
+        item = item.get(&part)?;
+    }
     let v = item.as_value()?;
     Some(match v.as_str() {
         Some(s) => s.to_string(),
@@ -83,7 +101,7 @@ fn show(doc: &DocumentMut, key: &str) -> Option<String> {
 
 /// Write `text`, check that the project still loads, and roll back if it does not.
 fn commit(project: &Project, old: &str, new: String) -> CliResult<()> {
-    let path = project.root.join("Project.toml");
+    let path = project.toml_path();
     fs::write(&path, &new)?;
     if let Err(e) = Project::load(&project.root) {
         fs::write(&path, old)?;
@@ -94,7 +112,7 @@ fn commit(project: &Project, old: &str, new: String) -> CliResult<()> {
 
 fn set_value(project: &Project, key: &str, raw: &str) -> CliResult<()> {
     let (_, kind) = spec(key)?;
-    let (sec, name) = key.split_once('.').ok_or_else(|| CliError::new(ARGS, "Invalid key"))?;
+    let path = locate(project, key)?;
     let item: Item = match *kind {
         "int" => value(raw.parse::<i64>().map_err(|_| CliError::new(ARGS, format!("{key} expects a whole number")))?),
         "bool" => match raw {
@@ -111,22 +129,34 @@ fn set_value(project: &Project, key: &str, raw: &str) -> CliResult<()> {
         }
     };
     let (old, mut doc) = read_doc(project)?;
-    if !doc.contains_key(sec) {
-        doc[sec] = Item::Table(Table::new());
+    let Some((name, parents)) = path.split_last() else { return Err(CliError::new(ARGS, "Invalid key")) };
+    let mut table = doc.as_table_mut();
+    for part in parents {
+        table = table
+            .entry(part)
+            .or_insert_with(|| Item::Table(Table::new()))
+            .as_table_mut()
+            .ok_or_else(|| CliError::new(PROJECT, format!("[{part}] in Project.toml is not a table")))?;
     }
-    doc[sec][name] = item;
+    table.insert(name, item);
     commit(project, &old, doc.to_string())
 }
 
 fn unset_value(project: &Project, key: &str) -> CliResult<()> {
     spec(key)?;
-    let (sec, name) = key.split_once('.').ok_or_else(|| CliError::new(ARGS, "Invalid key"))?;
     if key == "project.name" || key == "project.type" {
         return Err(CliError::new(ARGS, format!("{key} is required and cannot be removed")));
     }
     let (old, mut doc) = read_doc(project)?;
-    if let Some(t) = doc.get_mut(sec).and_then(|i| i.as_table_mut()) {
-        t.remove(name);
+    let path = locate(project, key)?;
+    if let Some((name, parents)) = path.split_last() {
+        let mut table = Some(doc.as_table_mut());
+        for part in parents {
+            table = table.and_then(|t| t.get_mut(part)).and_then(|i| i.as_table_mut());
+        }
+        if let Some(t) = table {
+            t.remove(name);
+        }
     }
     commit(project, &old, doc.to_string())
 }
@@ -134,7 +164,7 @@ fn unset_value(project: &Project, key: &str) -> CliResult<()> {
 fn list(project: &Project) -> CliResult<()> {
     let (_, doc) = read_doc(project)?;
     for (k, kind) in KEYS {
-        match show(&doc, k) {
+        match show(project, &doc, k) {
             Some(v) => println!("{k} = {v}    ({kind})"),
             None => println!("{k}    (not set; {kind})"),
         }
@@ -150,7 +180,7 @@ pub fn run(a: SettingsArgs) -> CliResult<()> {
         Some(SettingsCmd::Get { key }) => {
             spec(&key)?;
             let (_, doc) = read_doc(&project)?;
-            match show(&doc, &key) {
+            match show(&project, &doc, &key) {
                 Some(v) => println!("{v}"),
                 None => return Err(CliError::new(GENERAL, format!("{key} is not set"))),
             }
@@ -163,12 +193,12 @@ pub fn run(a: SettingsArgs) -> CliResult<()> {
             unset_value(&project, &key)?;
             println!("Removed {key}");
         }
-        Some(SettingsCmd::Path) => println!("{}", project.root.join("Project.toml").display()),
+        Some(SettingsCmd::Path) => println!("{}", project.toml_path().display()),
         Some(SettingsCmd::Edit) => {
             let editor = std::env::var("VISUAL")
                 .or_else(|_| std::env::var("EDITOR"))
                 .unwrap_or_else(|_| if cfg!(windows) { "notepad".to_string() } else { "nano".to_string() });
-            let path = project.root.join("Project.toml");
+            let path = project.toml_path();
             let backup = fs::read_to_string(&path)?;
             let status = Command::new(&editor)
                 .arg(&path)
@@ -201,7 +231,7 @@ fn interactive(project: &Project) -> CliResult<()> {
         println!();
         let (_, doc) = read_doc(project)?;
         for (i, (k, kind)) in KEYS.iter().enumerate() {
-            let cur = show(&doc, k).unwrap_or_else(|| "(not set)".to_string());
+            let cur = show(project, &doc, k).unwrap_or_else(|| "(not set)".to_string());
             println!("{:>2}. {k} = {cur}    ({kind})", i + 1);
         }
         print!("\nNumber or key to change (blank to finish): ");

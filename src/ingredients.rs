@@ -18,7 +18,13 @@ const OLD_DIR: &str = "assets";
 const OLD_REGISTRY: &str = "Assets.toml";
 
 /// The ingredients folder of a project; older projects may still have `assets/`.
+/// Ingredients are shared by every place of a universe, so they live at its root.
+fn base(root: &Path) -> PathBuf {
+    crate::universe::universe_of(root).unwrap_or_else(|| root.to_path_buf())
+}
+
 pub fn dir(root: &Path) -> PathBuf {
+    let root = &base(root);
     let old = root.join(OLD_DIR);
     if !root.join(DIR).is_dir() && old.is_dir() && !old.join("Instance.data.hjson").exists() {
         old
@@ -28,6 +34,7 @@ pub fn dir(root: &Path) -> PathBuf {
 }
 
 fn registry_path(root: &Path) -> PathBuf {
+    let root = &base(root);
     let old = root.join(OLD_REGISTRY);
     if !root.join(REGISTRY).exists() && old.exists() {
         old

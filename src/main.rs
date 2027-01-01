@@ -39,6 +39,8 @@ mod upload;
 mod util;
 mod validate;
 mod xml;
+mod universe;
+mod universe_cmd;
 mod zstd;
 
 use clap::{CommandFactory, Parser, Subcommand};
@@ -48,6 +50,9 @@ use error::CliResult;
 #[derive(Parser)]
 #[command(name = "stewdio", version, about)]
 struct Cli {
+    /// Which place of a universe to act on (default: the folder you are in, else the start place)
+    #[arg(long = "in", global = true, value_name = "PLACE")]
+    in_place: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -119,6 +124,10 @@ enum Command {
     },
     /// Insert a .rbxm, .rbxmx, .fbx, .glb, .gltf or .obj model into the project
     Import(import::ImportArgs),
+    /// Create and manage universes, their places, packages and avatar settings
+    Universe(universe_cmd::UniverseArgs),
+    /// Turn a single-place project into a universe
+    Migrate(universe_cmd::MigrateArgs),
     /// Display Stewdio version
     Version,
 }
@@ -131,6 +140,9 @@ struct CompletionsArgs {
 }
 
 fn run(cli: Cli) -> CliResult<()> {
+    if let Some(p) = cli.in_place {
+        project::select_place(p);
+    }
     match cli.command {
         Command::New(a) => commands::new_project(a),
         Command::Init(a) => commands::init_project(a),
@@ -172,6 +184,8 @@ fn run(cli: Cli) -> CliResult<()> {
             Ok(())
         }
         Command::Import(a) => import::run(a),
+        Command::Universe(a) => universe_cmd::run(a),
+        Command::Migrate(a) => universe_cmd::migrate(a),
         Command::Version => {
             println!("stewdio {}", env!("CARGO_PKG_VERSION"));
             Ok(())

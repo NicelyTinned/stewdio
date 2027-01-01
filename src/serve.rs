@@ -97,7 +97,7 @@ fn load(source: &Source) -> CliResult<Snapshot> {
                 name: p.file.project.name.clone(),
                 is_place: !p.is_model(),
                 roots: l.roots,
-                watch: vec![p.root],
+                watch: std::iter::once(p.root).chain(p.universe.map(|u| u.join(crate::universe::PACKAGES))).collect(),
                 project: Value::Null,
                 warnings: l.diags.into_iter().map(|d| d.msg).collect(),
             })

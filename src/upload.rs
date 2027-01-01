@@ -32,6 +32,12 @@ pub struct UploadArgs {
     /// Do not keep a local snapshot of the uploaded file (needed by `stewdio revert`)
     #[arg(long)]
     pub no_history: bool,
+    /// Universe only: update StewdioPackages in the other places without asking
+    #[arg(long, conflicts_with = "no_sync")]
+    pub sync: bool,
+    /// Universe only: leave the other places alone
+    #[arg(long)]
+    pub no_sync: bool,
 }
 
 pub fn ask_id(what: &str) -> CliResult<u64> {
@@ -168,6 +174,10 @@ pub fn run(a: UploadArgs) -> CliResult<()> {
     if !a.force && !util::confirm("Upload this place to Roblox?") {
         return Err(CliError::new(GENERAL, "Upload cancelled"));
     }
+    // only a normal push of this place's own build counts for package syncing
+    let universe_push = project
+        .as_ref()
+        .filter(|p| a.file.is_none() && p.file.roblox.place_id == Some(place) && p.file.roblox.universe_id == Some(universe));
     ui::step("Uploading...");
     let version = send(&file, is_binary, universe, place, a.publish, key)?;
     ui::success("Upload successful!");
@@ -178,6 +188,11 @@ pub fn run(a: UploadArgs) -> CliResult<()> {
     if let (Some(p), false) = (&project, a.no_history) {
         if let Err(e) = history::record(&p.root, &file, universe, place, &version, version_type) {
             ui::warning(&format!("could not keep a local snapshot for `stewdio revert`: {e}"));
+        }
+    }
+    if let Some(p) = universe_push {
+        if p.universe.is_some() {
+            crate::universe_cmd::after_push(p, place, a.publish, a.sync, a.no_sync, a.force, a.profile.as_deref())?;
         }
     }
     Ok(())

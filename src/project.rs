@@ -1,11 +1,13 @@
 use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::api::Mode;
 use crate::config::Global;
 use crate::error::*;
 use crate::rbxl::Compression;
+use crate::universe;
 use crate::util;
 
 pub const FORMAT_VERSION: &str = "1";
@@ -45,7 +47,7 @@ pub struct ProjectFile {
 }
 
 /// Where `stewdio stewally install` puts packages, as folders inside the project.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default)]
 pub struct StewallySection {
     pub shared: Option<String>,
@@ -56,7 +58,7 @@ pub struct StewallySection {
 }
 
 /// Who owns assets uploaded by Stewdio (defaults to the owner of the API key).
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default)]
 pub struct IngredientsSection {
     pub creator_user_id: Option<u64>,
@@ -86,7 +88,7 @@ pub struct RobloxSection {
     pub place_id: Option<u64>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default)]
 pub struct CompilerSection {
     pub format: Option<String>,
@@ -96,7 +98,7 @@ pub struct CompilerSection {
     pub compression: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct DecompilerSection {
     pub extract_scripts: bool,
@@ -109,7 +111,7 @@ impl Default for DecompilerSection {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct TemplatesSection {
     pub name: String,
@@ -133,6 +135,15 @@ pub struct Settings {
 pub struct Project {
     pub root: PathBuf,
     pub file: ProjectFile,
+    /// Set when this is one place of a universe (`root` is then the place folder).
+    pub universe: Option<PathBuf>,
+}
+
+static IN_PLACE: OnceLock<String> = OnceLock::new();
+
+/// `--in <place>`: which place of a universe commands act on.
+pub fn select_place(name: String) {
+    let _ = IN_PLACE.set(name);
 }
 
 fn one_of(what: &str, v: &str, allowed: &[&str]) -> CliResult<()> {
@@ -161,7 +172,7 @@ impl Project {
     pub fn current() -> CliResult<Project> {
         let cwd = std::env::current_dir()?;
         match Self::find_root(&cwd) {
-            Some(root) => Self::load(&root),
+            Some(root) => Self::resolve(&root, &cwd),
             None => Err(CliError::new(
                 PROJECT,
                 "Project.toml not found in this directory or any parent (run `stewdio new` or `stewdio init`)",
@@ -169,12 +180,76 @@ impl Project {
         }
     }
 
+    /// Pick the place when `root` is a universe: `--in`, else the folder we are in, else the start place.
+    fn resolve(root: &Path, cwd: &Path) -> CliResult<Project> {
+        let Some(u) = universe::read(root)? else {
+            if IN_PLACE.get().is_some() {
+                return Err(CliError::new(ARGS, "--in only works inside a universe"));
+            }
+            return Self::load(root);
+        };
+        let here = cwd
+            .strip_prefix(root)
+            .ok()
+            .and_then(|p| p.components().next())
+            .map(|c| c.as_os_str().to_string_lossy().to_string())
+            .filter(|n| u.places.contains_key(n));
+        let name = IN_PLACE.get().cloned().or(here).unwrap_or_else(|| {
+            eprintln!("Using the start place '{}' (choose another with --in <place>)", u.start());
+            u.start().to_string()
+        });
+        Self::load_place(root, u, &name)
+    }
+
+    fn load_place(uroot: &Path, u: universe::UniverseFile, name: &str) -> CliResult<Project> {
+        let Some(entry) = u.places.get(name).cloned() else {
+            let known: Vec<&str> = u.places.keys().map(String::as_str).collect();
+            return Err(CliError::new(PROJECT, format!("No place '{name}' in this universe (places: {})", known.join(", "))));
+        };
+        let root = uroot.join(name);
+        if !root.is_dir() {
+            return Err(CliError::new(PROJECT, format!("The folder of place '{name}' is missing: {}", root.display())));
+        }
+        let mut compiler = u.compiler;
+        compiler.output = entry.output;
+        let file = ProjectFile {
+            project: ProjectSection { name: name.to_string(), version: default_version(), kind: default_kind() },
+            roblox: RobloxSection { universe_id: u.universe.universe_id, place_id: entry.place_id },
+            compiler,
+            decompiler: u.decompiler,
+            templates: u.templates,
+            ingredients: u.ingredients,
+            stewally: u.stewally,
+        };
+        Self::check(&file)?;
+        Ok(Project { root, file, universe: Some(uroot.to_path_buf()) })
+    }
+
+    /// The `Project.toml` that configures this project.
+    pub fn toml_path(&self) -> PathBuf {
+        self.universe.as_ref().unwrap_or(&self.root).join("Project.toml")
+    }
+
     pub fn load(root: &Path) -> CliResult<Project> {
+        if let Some(u) = universe::read(root)? {
+            let start = u.start().to_string();
+            return Self::load_place(root, u, &start);
+        }
+        if let (Some(uroot), Ok(abs)) = (universe::universe_of(root), fs::canonicalize(root)) {
+            if let (Some(u), Some(name)) = (universe::read(&uroot)?, abs.file_name()) {
+                return Self::load_place(&uroot, u, &name.to_string_lossy());
+            }
+        }
         let path = root.join("Project.toml");
         let text = fs::read_to_string(&path)
             .map_err(|e| CliError::new(PROJECT, format!("Invalid Project.toml: cannot read ({e})")))?;
         let file: ProjectFile = toml::from_str(&text)
             .map_err(|e| CliError::new(PROJECT, format!("Invalid Project.toml: {e}")))?;
+        Self::check(&file)?;
+        Ok(Project { root: root.to_path_buf(), file, universe: None })
+    }
+
+    fn check(file: &ProjectFile) -> CliResult<()> {
         if file.project.name.trim().is_empty() {
             return Err(CliError::new(PROJECT, "Invalid Project.toml: project.name is empty"));
         }
@@ -188,7 +263,7 @@ impl Project {
         if let Some(v) = &file.compiler.compression {
             one_of("compiler.compression", v, &["automatic", "enabled", "disabled", "zstd"])?;
         }
-        Ok(Project { root: root.to_path_buf(), file })
+        Ok(())
     }
 
     pub fn is_model(&self) -> bool {

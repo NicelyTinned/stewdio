@@ -196,7 +196,23 @@ pub fn pull(a: PullArgs) -> CliResult<()> {
     {
         return Err(CliError::new(GENERAL, "Cancelled"));
     }
-    let backup = fsproj::save_project(&project.root, false, &decoded.roots)?;
+    let mut roots = decoded.roots;
+    if let Some(u) = &project.universe {
+        // the universe folder is the source of truth for packages; a pull never overwrites it
+        let remote = crate::universe::take(&mut roots);
+        let mut diags = Vec::new();
+        let local = crate::universe::load_packages(u, &mut diags);
+        for (disk, inst) in &remote {
+            let svc = crate::universe::REALMS.iter().find(|r| r.0 == *disk).map(|r| r.1);
+            let (mut a, mut b) = (String::new(), String::new());
+            inst.children.iter().for_each(|c| crate::universe::describe(c, &mut a));
+            local.iter().filter(|l| Some(l.0) == svc).flat_map(|l| &l.1.children).for_each(|c| crate::universe::describe(c, &mut b));
+            if a != b {
+                ui::warning(&format!("StewdioPackages/{disk} differs on Roblox; your local packages were kept"));
+            }
+        }
+    }
+    let backup = fsproj::save_project(&project.root, false, &roots)?;
     ui::success("Pulled the latest place");
     if let Some(b) = backup {
         println!("Previous instances backed up in {}", b.display());

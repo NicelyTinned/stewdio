@@ -96,3 +96,27 @@ pub fn request_form(method: &str, url: &str, headers: &[(&str, String)], forms: 
     cfg.push_str(&format!("url = \"{}\"\n", esc(url)));
     run_curl(method, cfg)
 }
+
+/// A cookie-authenticated request (the legacy web APIs). Redirects are not followed, so the
+/// cookie is never sent anywhere else. Returns the response and its `x-csrf-token`, if any.
+pub fn request_cookie(method: &str, url: &str, cookie: &str, csrf: Option<&str>, json: Option<&str>) -> Result<(Resp, Option<String>), String> {
+    let dir = crate::util::temp_dir("headers").map_err(|e| e.to_string())?;
+    let dump = dir.join("h");
+    let mut headers = vec![("Cookie", format!(".ROBLOSECURITY={cookie}")), ("Content-Type", "application/json".to_string())];
+    if let Some(t) = csrf {
+        headers.push(("x-csrf-token", t.to_string()));
+    }
+    let mut cfg = header_lines(&headers);
+    cfg.push_str("max-redirs = 0\n");
+    cfg.push_str(&format!("dump-header = \"{}\"\n", esc(&dump.to_string_lossy())));
+    if let Some(t) = json {
+        cfg.push_str(&format!("data = \"{}\"\n", esc(t)));
+    }
+    cfg.push_str(&format!("url = \"{}\"\n", esc(url)));
+    let resp = run_curl(method, cfg);
+    let token = std::fs::read_to_string(&dump).ok().and_then(|h| {
+        h.lines().filter_map(|l| l.split_once(':')).find(|(k, _)| k.eq_ignore_ascii_case("x-csrf-token")).map(|(_, v)| v.trim().to_string())
+    });
+    let _ = std::fs::remove_dir_all(dir);
+    Ok((resp?, token))
+}
