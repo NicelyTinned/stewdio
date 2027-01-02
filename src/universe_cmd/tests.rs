@@ -5,7 +5,7 @@ fn patching_a_place_replaces_only_packages() {
     let mut part = Instance::new("1", "Part", "StudioWork");
     part.properties.push(crate::model::Property {
         name: "UniqueId".into(),
-        ty: "Opaque:1F".into(),
+        ty: "UniqueId".into(),
         value: crate::model::PropValue::Text("00".repeat(16)),
     });
     let mut ws = Instance::new("w", "Workspace", "Workspace");
@@ -18,7 +18,7 @@ fn patching_a_place_replaces_only_packages() {
     let out = rbxl::decode_preserving(&bytes).unwrap();
     assert!(out.warnings.is_empty());
     let ws = out.roots.iter().find(|r| r.class == "Workspace").unwrap();
-    assert_eq!(ws.children[0].properties.iter().filter(|p| p.ty == "Opaque:1F").count(), 1);
+    assert_eq!(ws.children[0].properties.iter().filter(|p| p.ty == "UniqueId").count(), 1);
     let rs = out.roots.iter().find(|r| r.class == "ReplicatedStorage").unwrap();
     assert_eq!(rs.children[0].children[0].name, "Util");
 }

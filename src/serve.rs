@@ -254,7 +254,7 @@ fn encode(p: &Property, refs: &HashMap<String, String>) -> Option<(String, Value
         "Content" => {
             let url = match v {
                 PropValue::Text(t) => t.as_str(),
-                _ => text(v, "url").unwrap_or(""),
+                _ => text(v, "uri").or_else(|| text(v, "url")).unwrap_or(""),
             };
             if name.ends_with("Content") {
                 let inner = if url.is_empty() { s("None") } else { one("Uri", s(url)) };

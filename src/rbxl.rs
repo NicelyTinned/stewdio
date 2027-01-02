@@ -15,6 +15,8 @@ const MAGIC: &[u8] = b"<roblox!\x89\xff\r\n\x1a\n";
 
 /// String-typed properties whose XML type is BinaryString.
 const BINARY_NAMES: &[&str] = &[
+    "SerializedOverrides",
+    "PhysicsData",
     "Tags",
     "AttributesSerialize",
     "MaterialColors",
@@ -457,9 +459,9 @@ fn decode_values(
             let mut out = Vec::new();
             for _ in 0..n {
                 let flag = c.u8()?;
-                if flag == 0 {
+                if flag == 0 || flag == 2 {
                     out.push(fl(vec![("CustomPhysics", tx("false"))]));
-                } else if flag == 1 {
+                } else if flag == 1 || flag == 3 {
                     let mut v = [0f32; 5];
                     for k in 0..5 {
                         v[k] = c.f32()?;
@@ -472,6 +474,12 @@ fn decode_values(
                         ("FrictionWeight", tx(ft(v[3]))),
                         ("ElasticityWeight", tx(ft(v[4]))),
                     ]));
+                    if flag == 3 {
+                        let a = c.f32()?;
+                        if let Some(PropValue::Fields(l)) = out.last_mut() {
+                            l.push(("AcousticAbsorption".to_string(), tx(ft(a))));
+                        }
+                    }
                 } else {
                     return Err(format!("unsupported PhysicalProperties flag {flag}"));
                 }
@@ -538,15 +546,25 @@ fn decode_values(
                 frames.into_iter().zip(has).map(|(f, h)| if *h != 0 { fl(vec![("CFrame", f)]) } else { tx("") }).collect(),
             )
         }
-        // UniqueId (16 bytes) and SecurityCapabilities (8 bytes): carried through untouched
-        0x1F | 0x21 => {
-            let w = if tid == 0x1F { 16 } else { 8 };
-            let total = n.checked_mul(w).ok_or("count overflow")?;
-            let raw = c.take(total)?;
+        // UniqueId: XML text is random(8 bytes) time(4) index(4); binary stores index, time, rotated random
+        0x1F => {
+            let raw = c.take(n.checked_mul(16).ok_or("count overflow")?)?;
             same(
-                if tid == 0x1F { "Opaque:1F" } else { "Opaque:21" },
-                (0..n).map(|i| tx((0..w).map(|lane| format!("{:02x}", raw[lane * n + i])).collect::<String>())).collect(),
+                "UniqueId",
+                (0..n)
+                    .map(|i| {
+                        let v: [u8; 16] = std::array::from_fn(|lane| raw[lane * n + i]);
+                        let random = u64::from_be_bytes(std::array::from_fn(|k| v[8 + k])).rotate_right(1);
+                        let time = u32::from_be_bytes(std::array::from_fn(|k| v[4 + k]));
+                        let index = u32::from_be_bytes(std::array::from_fn(|k| v[k]));
+                        tx(format!("{random:016x}{time:08x}{index:08x}"))
+                    })
+                    .collect(),
             )
+        }
+        0x21 => {
+            let v = c.i64s(n)?;
+            same("SecurityCapabilities", v.iter().map(|x| tx((*x as u64).to_string())).collect())
         }
         // Content: only the "none" and "uri" sources; object references are reported as unsupported
         0x22 => {
@@ -563,11 +581,11 @@ fn decode_values(
             let mut out = Vec::new();
             for k in kinds {
                 out.push(match k {
-                    1 => tx(format!("uri:{}", uris.next().ok_or("missing content uri")?)),
-                    _ => tx("none"),
+                    1 => fl(vec![("uri", tx(uris.next().ok_or("missing content uri")?))]),
+                    _ => fl(vec![("null", tx(""))]),
                 });
             }
-            same("Opaque:22", out)
+            same("Content", out)
         }
         _ => None,
     })
@@ -716,25 +734,16 @@ pub fn describe(data: &[u8]) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
-/// Decode for editing: values that only survive a binary rewrite (UniqueId, SecurityCapabilities,
-/// new-style Content) are left out, so they never end up in project files.
+/// Every value this codec understands is kept, so it reaches project files and XML.
 pub fn decode(data: &[u8]) -> Result<Decoded, String> {
-    let mut d = decode_preserving(data)?;
-    let content = d.roots.iter_mut().map(strip_opaque).sum::<usize>();
-    if content > 0 {
-        d.warnings.push(format!("{content} Content value(s) are not stored in projects and were skipped"));
-    }
-    Ok(d)
+    decode_preserving(data)
 }
 
-/// Returns how many Content values were removed (the only kind worth a warning).
-fn strip_opaque(i: &mut Instance) -> usize {
-    let content = i.properties.iter().filter(|p| p.ty == "Opaque:22").count();
-    i.properties.retain(|p| !p.ty.starts_with("Opaque:"));
-    content + i.children.iter_mut().map(strip_opaque).sum::<usize>()
+/// Is `name` a property of the `Content` datatype (binary 0x22), as opposed to a `ContentId` string?
+fn is_content_datatype(name: &str) -> bool {
+    name.ends_with("Content") || name == "DisplayImage"
 }
 
-/// Decode keeping every value this codec can write back, for rewriting a live place.
 pub fn decode_preserving(data: &[u8]) -> Result<Decoded, String> {
     if data.len() < 32 || &data[..MAGIC.len()] != MAGIC {
         return Err("Not a Roblox binary place file (bad header)".to_string());
@@ -1078,7 +1087,7 @@ fn encode_values(
                     }
                     ("Content", PropValue::Fields(f)) => f
                         .iter()
-                        .find(|(k, _)| k.as_str() == "url")
+                        .find(|(k, _)| k.as_str() == "url" || k.as_str() == "uri")
                         .and_then(|(_, x)| if let PropValue::Text(t) = x { Some(t.as_bytes().to_vec()) } else { None })
                         .unwrap_or_default(),
                     (_, PropValue::Text(t)) => t.as_bytes().to_vec(),
@@ -1217,21 +1226,28 @@ fn encode_values(
             b.extend(vals.iter().map(|v| fd(v, "CFrame").is_ok() as u8));
             0x1E
         }
-        "Opaque:1F" | "Opaque:21" => {
-            let (tid, w) = if ty == "Opaque:1F" { (0x1F, 16) } else { (0x21, 8) };
-            let rows = texts(vals)?
-                .into_iter()
-                .map(|t| {
-                    (0..w)
-                        .map(|k| t.get(2 * k..2 * k + 2).and_then(|h| u8::from_str_radix(h, 16).ok()))
-                        .collect::<Option<Vec<u8>>>()
-                        .ok_or_else(|| "invalid opaque value".to_string())
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            for lane in 0..w {
+        "UniqueId" => {
+            let mut rows = Vec::with_capacity(n);
+            for t in texts(vals)? {
+                let v = u128::from_str_radix(t.trim(), 16).map_err(|_| "invalid UniqueId".to_string())?;
+                let mut row = [0u8; 16];
+                row[..4].copy_from_slice(&(v as u32).to_be_bytes());
+                row[4..8].copy_from_slice(&((v >> 32) as u32).to_be_bytes());
+                row[8..].copy_from_slice(&((v >> 64) as u64).rotate_left(1).to_be_bytes());
+                rows.push(row);
+            }
+            for lane in 0..16 {
                 b.extend(rows.iter().map(|r| r[lane]));
             }
-            tid
+            0x1F
+        }
+        "SecurityCapabilities" => {
+            let v = texts(vals)?
+                .into_iter()
+                .map(|t| t.trim().parse::<u64>().map(|x| x as i64).map_err(|_| "invalid SecurityCapabilities".to_string()))
+                .collect::<Result<Vec<_>, _>>()?;
+            put_i64s(&mut b, &v);
+            0x21
         }
         "Opaque:22" => {
             let t = texts(vals)?;
@@ -1311,9 +1327,13 @@ fn encode_values(
         "PhysicalProperties" => {
             for v in vals {
                 if fx(v, "CustomPhysics")?.trim() == "true" {
-                    b.push(1);
+                    let acoustic = fd(v, "AcousticAbsorption").ok();
+                    b.push(if acoustic.is_some() { 3 } else { 1 });
                     for k in ["Density", "Friction", "Elasticity", "FrictionWeight", "ElasticityWeight"] {
                         b.extend_from_slice(&pf(fx(v, k)?)?.to_le_bytes());
+                    }
+                    if acoustic.is_some() {
+                        b.extend_from_slice(&pf(fx(v, "AcousticAbsorption")?)?.to_le_bytes());
                     }
                 } else {
                     b.push(0);
@@ -1455,8 +1475,20 @@ pub fn encode(roots: &[Instance], service_roots: bool, comp: Compression) -> Res
     for (gid, g) in groups.iter().enumerate() {
         for (j, (pname, pty)) in g.sig.iter().enumerate() {
             let vals: Vec<&PropValue> = g.props.iter().map(|ps| &ps[j].value).collect();
-            let res = encode_values(pty, &vals, &idmap, &mut sstr)
-                .map_err(|e| format!("{}.{}: {e}", g.class, pname))?;
+            // `FooContent` properties are the Content datatype (0x22), not a string like ContentId.
+            let res = if pty == "Content" && is_content_datatype(pname) {
+                let uris: Vec<PropValue> = vals
+                    .iter()
+                    .map(|v| match fd(v, "uri").or_else(|_| fd(v, "url")) {
+                        Ok(PropValue::Text(u)) if !u.is_empty() => tx(format!("uri:{u}")),
+                        _ => tx("none"),
+                    })
+                    .collect();
+                encode_values("Opaque:22", &uris.iter().collect::<Vec<_>>(), &idmap, &mut sstr)
+            } else {
+                encode_values(pty, &vals, &idmap, &mut sstr)
+            }
+            .map_err(|e| format!("{}.{}: {e}", g.class, pname))?;
             match res {
                 Some((tid, data)) => {
                     let mut b = Vec::new();
@@ -1538,9 +1570,9 @@ mod tests {
         let frame = fl(["X", "Y", "Z"].into_iter().chain(R_KEYS).map(|k| (k, tx("2"))).collect());
         let prop = |name: &str, ty: &str, value| Property { name: name.into(), ty: ty.into(), value };
         m.properties.push(prop("WorldPivotData", "OptionalCoordinateFrame", fl(vec![("CFrame", frame)])));
-        m.properties.push(prop("UniqueId", "Opaque:1F", tx("000102030405060708090a0b0c0d0e0f")));
-        m.properties.push(prop("Capabilities", "Opaque:21", tx("0001020304050607")));
-        m.properties.push(prop("Mesh", "Opaque:22", tx("uri:rbxassetid://1")));
+        m.properties.push(prop("UniqueId", "UniqueId", tx("000102030405060708090a0b0c0d0e0f")));
+        m.properties.push(prop("Capabilities", "SecurityCapabilities", tx("5")));
+        m.properties.push(prop("MeshContent", "Content", fl(vec![("uri", tx("rbxassetid://1"))])));
         let mut other = m.clone();
         other.id = "b".into();
         other.properties[0].value = tx("");
@@ -1550,8 +1582,11 @@ mod tests {
         assert!(kept.warnings.is_empty(), "{:?}", kept.warnings);
         assert_eq!(encode(&kept.roots, false, Compression::parse("automatic")).unwrap().bytes, bytes);
         let edit = decode(&bytes).unwrap();
-        assert_eq!(edit.roots[0].properties.len(), 1);
-        assert_eq!(edit.roots[0].properties[0].ty, "OptionalCoordinateFrame");
+        // editing keeps them too, so they reach project files and XML
+        assert_eq!(edit.roots[0].properties.len(), 4);
+        let xml = crate::rbxlx::encode(&edit.roots).unwrap();
+        let again = crate::rbxlx::decode(&xml).unwrap();
+        assert_eq!(encode(&again.roots, false, Compression::parse("automatic")).unwrap().bytes, bytes);
     }
 
     #[test]

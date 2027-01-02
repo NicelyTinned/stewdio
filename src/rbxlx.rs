@@ -52,6 +52,14 @@ pub fn decode(text: &str) -> Result<Decoded, String> {
     Ok(Decoded { roots, warnings: ctx.warnings })
 }
 
+fn is_brick_color(class: &str, name: &str) -> bool {
+    matches!(
+        name,
+        "BrickColor" | "brickColor" | "Color" | "TeamColor" | "HeadColor" | "TorsoColor" | "LeftArmColor"
+            | "RightArmColor" | "LeftLegColor" | "RightLegColor"
+    ) || (class == "BrickColorValue" && name == "Value")
+}
+
 fn element_value(p: &Element) -> PropValue {
     if p.has_elements() {
         PropValue::Fields(p.elements().map(|c| (c.name.clone(), element_value(c))).collect())
@@ -110,6 +118,8 @@ impl Ctx {
                 continue;
             }
             let value = element_value(p);
+            // Roblox XML writes BrickColor as <int>
+            let ty = if ty == "int" && is_brick_color(&inst.class, &pname) { "BrickColor".to_string() } else { ty };
             absorb(inst, Property { name: pname, ty, value });
         }
     }
@@ -218,7 +228,8 @@ fn encode_prop(
     ids: &HashMap<String, String>,
     shared: &mut Vec<(String, String)>,
 ) -> Result<Element, String> {
-    let mut el = Element::new(&p.ty).with_attr("name", &p.name);
+    let tag = if p.ty == "BrickColor" { "int" } else { p.ty.as_str() };
+    let mut el = Element::new(tag).with_attr("name", &p.name);
     match &p.value {
         PropValue::Text(t) => {
             let text = if p.ty == "Ref" && t != "null" {

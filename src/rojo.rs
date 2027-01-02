@@ -175,7 +175,8 @@ impl Exporter {
                 let url = match v {
                     PropValue::Text(t) => t.clone(),
                     PropValue::Fields(_) => {
-                        let u = field_of(v, "url");
+                        let mut u = field_of(v, "uri");
+                        if u == "0" || u.is_empty() { u = field_of(v, "url"); }
                         if u == "0" { String::new() } else { u.to_string() }
                     }
                 };

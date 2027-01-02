@@ -380,3 +380,14 @@ Open Cloud cannot list or roll back server-side place versions, so `revert` uses
 
 Exit codes: 0 success · 1 general · 2 arguments · 3 invalid project · 4 parsing · 5 compilation ·
 6 authentication · 7 upload · 8 unsupported format
+
+## Converting and importing
+
+    stewdio convert Place.rbxl                 # -> Place.rbxlx (no project needed)
+    stewdio convert Model.rbxmx Model.rbxm
+    stewdio import 123456789 --into Workspace  # a model asset id, rbxassetid:// or Creator Store link
+
+Asset downloads need the `legacy-asset:manage` key permission.
+
+Binary files now keep `Content`, `UniqueId` and `SecurityCapabilities` values in projects and XML.
+Projects decompiled with an older build need a fresh `pull` or `decompile` to get them back.

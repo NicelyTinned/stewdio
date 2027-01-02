@@ -12,7 +12,7 @@ use crate::{auth, commands, fsproj, ingredients, remote, ui, util};
 
 #[derive(Args)]
 pub struct ImportArgs {
-    /// Model file: .rbxm, .rbxmx, .fbx, .glb, .gltf or .obj
+    /// Model file (.rbxm, .rbxmx, .fbx, .glb, .gltf, .obj), or a Roblox model asset: 123, rbxassetid://123 or a Creator Store link
     pub file: PathBuf,
     /// Parent for the model: an $id or a path such as Workspace/Props (default: Workspace)
     #[arg(long)]
@@ -23,13 +23,31 @@ pub struct ImportArgs {
     /// Keep a rigged model as it is instead of turning it into a character
     #[arg(long)]
     pub no_character: bool,
-    /// Authentication profile to use (3D files only)
+    /// Authentication profile to use (3D files and asset ids)
     #[arg(long)]
     pub profile: Option<String>,
 }
 
 fn err(msg: impl Into<String>) -> CliError {
     CliError::new(GENERAL, msg)
+}
+
+/// The asset id, if `arg` names a Roblox asset and not a file.
+fn asset_id(arg: &str) -> Option<u64> {
+    let digits = |s: &str| {
+        let d: String = s.chars().take_while(char::is_ascii_digit).collect();
+        d.parse::<u64>().ok().filter(|n| *n > 0)
+    };
+    if let Some(rest) = arg.strip_prefix("rbxassetid://") {
+        return digits(rest);
+    }
+    if arg.contains("roblox.com/") {
+        return ["/asset/", "/library/", "/models/", "?id="].iter().find_map(|k| arg.split_once(k).and_then(|(_, r)| digits(r)));
+    }
+    if arg.chars().all(|c| c.is_ascii_digit()) {
+        return digits(arg);
+    }
+    None
 }
 
 fn contains(data: &[u8], needle: &[u8]) -> bool {
@@ -386,9 +404,25 @@ pub fn run(a: ImportArgs) -> CliResult<()> {
     }
     let mut roots = loaded.roots;
     let file = a.file.clone();
-    let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-    let data = std::fs::read(&file).map_err(|e| err(format!("cannot read {}: {e}", file.display())))?;
-    let name = util::sanitize_name(&file.file_stem().unwrap_or_default().to_string_lossy());
+    // a real file wins over an id with the same spelling
+    let asset = if file.exists() { None } else { asset_id(&file.to_string_lossy()) };
+    let ext = match asset {
+        Some(_) => "asset".to_string(),
+        None => file.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase(),
+    };
+    let data = match asset {
+        Some(id) => {
+            let key = auth::current_key(a.profile.as_deref())
+                .ok_or_else(|| CliError::new(AUTH, "no API key configured (run `stewdio auth login`)"))?;
+            ui::step("Downloading model...");
+            remote::download_asset(id, None, &key, "Asset")?
+        }
+        None => std::fs::read(&file).map_err(|e| err(format!("cannot read {}: {e}", file.display())))?,
+    };
+    let name = match asset {
+        Some(id) => format!("Asset{id}"),
+        None => util::sanitize_name(&file.file_stem().unwrap_or_default().to_string_lossy()),
+    };
 
     // check the destination before anything is uploaded
     let dest = if a.starter_character { Some("StarterPlayer".to_string()) } else { a.into.clone() };
@@ -405,7 +439,7 @@ pub fn run(a: ImportArgs) -> CliResult<()> {
 
     let rigged_file = file_is_rigged(&ext, &data);
     let model = match ext.as_str() {
-        "rbxm" | "rbxmx" => data,
+        "rbxm" | "rbxmx" | "asset" => data,
         "gltf" if gltf_json(&data).is_some_and(|v| format!("{v:?}").contains(".bin")) => {
             return Err(err("This .gltf needs a separate .bin file, which cannot be uploaded. Export it as .glb"));
         }
@@ -452,6 +486,14 @@ pub fn run(a: ImportArgs) -> CliResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asset_ids() {
+        assert_eq!(asset_id("123"), Some(123));
+        assert_eq!(asset_id("rbxassetid://45"), Some(45));
+        assert_eq!(asset_id("https://create.roblox.com/store/asset/678/Chair"), Some(678));
+        assert_eq!(asset_id("chair.rbxm"), None);
+    }
 
     #[test]
     fn obj_becomes_a_glb() {

@@ -14,6 +14,7 @@ mod settings;
 mod tools;
 mod tui;
 mod config;
+mod convert;
 mod cred;
 mod error;
 mod form;
@@ -124,6 +125,8 @@ enum Command {
     },
     /// Insert a .rbxm, .rbxmx, .fbx, .glb, .gltf or .obj model into the project
     Import(import::ImportArgs),
+    /// Convert a place or model between binary and XML (no project needed)
+    Convert(convert::ConvertArgs),
     /// Create and manage universes, their places, packages and avatar settings
     Universe(universe_cmd::UniverseArgs),
     /// Turn a single-place project into a universe
@@ -184,6 +187,7 @@ fn run(cli: Cli) -> CliResult<()> {
             Ok(())
         }
         Command::Import(a) => import::run(a),
+        Command::Convert(a) => convert::run(a),
         Command::Universe(a) => universe_cmd::run(a),
         Command::Migrate(a) => universe_cmd::migrate(a),
         Command::Version => {
